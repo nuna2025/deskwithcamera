@@ -8,6 +8,8 @@
     python -m projects.finger_counting.train --only 2026-11-25 --note "dark only"   use only sessions whose name contains this (comma = several); test only
     python -m projects.finger_counting.train --skip 2026-11-25                      use all sessions EXCEPT these; test only
     python -m projects.finger_counting.train --only 2026-11-25 --save               same, and ALSO save this model for the app
+    python -m projects.finger_counting.train --no-corr                              leave the corrected frames (key W in the app) out
+    python -m projects.finger_counting.train --corr-weight 10                       corrected frames count 10x while learning (default 5)
     python -m projects.finger_counting.train --drop 00010,10010   leave these shapes out (e.g. shapes your hand cannot show cleanly)
 
 How it is tested (the honest way): the model is trained on one filming session and tested on ANOTHER one it has never seen
@@ -32,9 +34,11 @@ from projects.finger_counting.recorder import name_of
 
 FINAL = DATA_DIR / "dataset"
 KINDS = ("forest", "extra", "mlp")
+CORR = "corrections"          # frames you corrected while testing the app (corrections.py): used for learning only, never for testing
+CORR_WEIGHT = 5               # a corrected frame counts this many times while learning (there are few of them)
 
 
-def load(drop=(), only=(), skip=()):
+def load(drop=(), only=(), skip=(), corr=True):
     f = FINAL / "dataset.npz"
     if not f.exists():
         sys.exit("No final data set yet. Run:  python -m projects.finger_counting.dataset build / confirm")
@@ -51,12 +55,20 @@ def load(drop=(), only=(), skip=()):
     if only or skip:                                                      # compare filming conditions: only / without some sessions
         def pick(name):
             name = str(name)
+            if name == CORR:                                              # corrections follow --no-corr, not --only / --skip
+                return True
             return (not only or any(o in name for o in only)) and not any(k in name for k in skip)
         keep = np.array([pick(x) for x in d["session"]])
         print(f"[train] sessions used: {', '.join(sorted(set(str(x) for x in d['session'][keep])))}   ({int((~keep).sum())} frames left out)")
         if not keep.any():
             sys.exit("No session matches --only / --skip.  Run:  python -m projects.finger_counting.dataset status")
         d = {k: v[keep] for k, v in d.items()}
+    is_c = np.array([str(x) == CORR for x in d["session"]])
+    if is_c.any() and not corr:
+        d = {k: v[~is_c] for k, v in d.items()}
+        print(f"[train] {int(is_c.sum())} corrected frames left out (--no-corr)")
+    elif is_c.any():
+        print(f"[train] {int(is_c.sum())} corrected frames from the app tests are used for learning (each counts {CORR_WEIGHT}x, never for testing)")
     if drop:                                                              # shapes you cannot show reliably: leave them out completely
         keep = np.array([str(b) not in drop for b in d["bits"]])
         print(f"[train] shapes left out ({', '.join(sorted(drop))}): {int((~keep).sum())} frames")
@@ -93,11 +105,20 @@ def make(kind):
 
 
 def folds(d):
-    """[(name, train mask, test mask)]: always train and test on different videos."""
-    sess = sorted(set(str(s) for s in d["session"]))
+    """[(name, train mask, test mask)]: always train and test on different videos. Corrected frames only ever train."""
+    is_c = np.array([str(x) == CORR for x in d["session"]])
+    sess = sorted(set(str(s) for s in d["session"]) - {CORR})
     if len(sess) >= 2:
         return [(f"test on {s[-8:]}", d["session"] != s, d["session"] == s) for s in sess]
-    return [("take 1 -> take 2", d["take"] == 1, d["take"] == 2), ("take 2 -> take 1", d["take"] == 2, d["take"] == 1)]
+    return [("take 1 -> take 2", (d["take"] == 1) | is_c, (d["take"] == 2) & ~is_c),
+            ("take 2 -> take 1", (d["take"] == 2) | is_c, (d["take"] == 1) & ~is_c)]
+
+
+def weighted(d, tr):
+    """Indices of the learning frames; corrected frames are repeated CORR_WEIGHT times."""
+    idx = np.where(tr)[0]
+    extra = idx[np.array([str(d["session"][i]) == CORR for i in idx], dtype=bool)]
+    return np.concatenate([idx] + [extra] * (CORR_WEIGHT - 1)) if len(extra) else idx
 
 
 def evaluate(kind, d, Y, fl):
@@ -106,7 +127,8 @@ def evaluate(kind, d, Y, fl):
     for name, tr, te in fl:
         if not tr.any() or not te.any():
             continue
-        Xa, Ya = augment(d["X"][tr], Y[tr])
+        wi = weighted(d, tr)
+        Xa, Ya = augment(d["X"][wi], Y[wi])
         clf = make(kind).fit(Xa, Ya)
         p.append(np.asarray(clf.predict(d["X"][te])).reshape(te.sum(), 5).astype(int))
         t.append(Y[te])
@@ -208,10 +230,13 @@ def main(argv):
         save = "--save" in argv                                           # a model from a part of the data replaces the real one only on purpose
         print("[train] --only/--skip: the model is SAVED for the app (--save)" if save else
               "[train] --only/--skip: test only, the saved model stays untouched (add --save to keep this model for the app)")
-    d = load(drop, only, skip)
+    global CORR_WEIGHT
+    if "--corr-weight" in argv:
+        CORR_WEIGHT = max(1, int(argv[argv.index("--corr-weight") + 1]))
+    d = load(drop, only, skip, "--no-corr" not in argv)
     Y = to_y(d["bits"])
     fl = folds(d)
-    n_sess = len(set(str(s) for s in d["session"]))
+    n_sess = len(set(str(s) for s in d["session"]) - {CORR})
     out = [f"Data: {len(Y)} frames, {n_sess} session(s)    {datetime.now():%Y-%m-%d %H:%M}",
            "Test: " + ", ".join(n for n, _, _ in fl) + "   (the model never sees the video it is tested on)", ""]
     results = {}
@@ -290,7 +315,8 @@ def main(argv):
     if not save:
         print("\n(--no-save: the saved model was not changed)")
         return
-    Xa, Ya = augment(d["X"], Y)
+    wi = weighted(d, np.ones(len(Y), bool))
+    Xa, Ya = augment(d["X"][wi], Y[wi])
     clf = make(best).fit(Xa, Ya)
     ex, co, _ = scores(*results[best][:2])
     info = f"{best}, {len(Y)} frames, {n_sess} session(s); tested on unseen videos: pattern {ex:.0%}, number {co:.0%}"

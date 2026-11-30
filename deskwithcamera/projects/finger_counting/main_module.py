@@ -11,7 +11,8 @@ Afterwards the model is switched on. More rounds = better model.
 
 Buttons (hold a hand on them): HOME, METHOD (Landmarks / Model), RECORD (becomes STOP while recording).
 Keys: M = method, R = record / stop (only with DEV_BUTTONS or keys), V = video session for the data set, F = film only what is in data/redo.txt again,
-X = (during a session) mark the pattern that just failed (see recorder.py).
+X = (during a session) mark the pattern that just failed (see recorder.py),
+      W = the table shows a WRONG number: save the picture + hand points for correcting (corrections.py).
 Camera preview window on the laptop: M, R.
 Every time a NEW number is shown, the table picture is saved in data/captures/ (SAVE_CAPTURES = False switches that off).
 The first start downloads the MediaPipe hand model (about 7 MB) once: pip install mediapipe scikit-learn
@@ -80,6 +81,7 @@ class FingerCounting(Module):
         self._t_last = 0.0
         self._err_printed = False
         self._frame = None
+        self._raw_hands = []                  # the hands (with points) of the last picture: key W saves them
         self.dark = START_DARK
         self._fg = TEXT_COLOR
         self.vs = None                        # recording session (key V), None = not recording a video
@@ -105,7 +107,7 @@ class FingerCounting(Module):
 
     def handle_event(self, event, app):
         if event.type == pygame.KEYDOWN:
-            ch = {pygame.K_m: "m", pygame.K_r: "r", pygame.K_v: "v", pygame.K_f: "f", pygame.K_x: "x", pygame.K_b: "b"}.get(event.key)
+            ch = {pygame.K_m: "m", pygame.K_r: "r", pygame.K_v: "v", pygame.K_f: "f", pygame.K_x: "x", pygame.K_b: "b", pygame.K_w: "w"}.get(event.key)
             if ch:
                 self.key(ch, app)
 
@@ -124,11 +126,38 @@ class FingerCounting(Module):
             self.start_video(app, redo=True)
         elif ch == "x" and self.vs is not None:
             self.vs.mark(time.time())
+        elif ch == "w" and self.vs is None and self.rec is None:
+            self.report_wrong()
         elif ch == "r":
             if self.rec is None:
                 self.start_record(app)
             else:
                 self.stop_record(app)
+
+    def report_wrong(self):
+        """Key W: the table shows a WRONG number. Save the camera picture + hand points; label them later (corrections.py)."""
+        frame, hands = self._frame, list(self._raw_hands)
+        if frame is None or not hands:
+            self.note = ("No hand to save", time.time() + 3)
+            return
+        said = []
+        for hd in hands:
+            if self.method == 1 and self.model.ready:
+                b = self.model.predict_bits(H.features(hd.pts))
+            else:
+                b = None
+            said.append("".join("1" if v else "0" for v in (b if b is not None else H.finger_states(hd.pts))))
+        frame = frame.copy()
+        method = METHODS[self.method]
+
+        def work():
+            try:
+                from projects.finger_counting import corrections
+                corrections.save_wrong(frame, hands, said, method)
+            except Exception as e:
+                print(f"[fingers] could not save the correction: {e}")
+        threading.Thread(target=work, daemon=True).start()
+        self.note = ("Saved for correction (W)", time.time() + 3)
 
     # --- video session (key V) ------------------------------------------------------
     def start_video(self, app, redo=False):
@@ -266,6 +295,7 @@ class FingerCounting(Module):
                 continue
             on_table.append(hd)
         on_table.sort(key=lambda hd: float(hd.pts[0, 0]))                     # left to right
+        self._raw_hands = list(on_table)
         self.hands = [self._describe(hd, app) for hd in on_table]
         if self.rec is not None:
             self._record_step(step, app, on_table)
@@ -468,7 +498,7 @@ class FingerCounting(Module):
             cv2.imshow(PREVIEW_WINDOW, img)
             k = cv2.waitKey(1) & 0xFF
             ch = chr(k).lower() if 0 < k < 128 else ""
-            if ch in ("m", "r", "v", "f", "x", "b"):          # same keys as in the projector window
+            if ch in ("m", "r", "v", "f", "x", "b", "w"):     # same keys as in the projector window
                 self.key(ch, app)
         except cv2.error:
             self._preview_on = False
