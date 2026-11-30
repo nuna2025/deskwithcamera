@@ -379,8 +379,8 @@ class ButtonPanel:
                 col = config.LINE_COLOR
             if not (live and enabled):
                 col = _mix(col, config.BG_COLOR, 0.55)                       # dim
-            # feedback color (progress, "fired"): green; on the green HOME button cream, so it stays visible
-            fb = config.LINE_COLOR if (rnd and not s.danger) else config.CAM_ON_COLOR
+            # feedback color (progress, "fired"): green; on the green HOME button the red of the title
+            fb = config.CAM_LABEL_COLOR if (rnd and not s.danger) else config.CAM_ON_COLOR
             ring = col if st.mode != "wait" else fb
             if rnd:
                 rad, width = r.w // 2, opt("CIRCLE_RING")
