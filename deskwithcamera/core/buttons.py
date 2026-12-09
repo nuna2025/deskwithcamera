@@ -125,8 +125,11 @@ class ButtonPanel:
         self._en_prev = {}          # enabled state of every button in the last frame
         self._resettle = {}         # button -> seconds left to wait after its look changed (dim <-> bright)
         self._frac = {}             # last changed fraction per zone (for the log line when a button fires)
+        self._weak_t = {}           # seconds a zone differed a bit, but not enough (for the log line)
         self._global_t = 0.0        # seconds the WHOLE picture has been different (shadow of a body, exposure change)
         self._prev_cells = {}       # coarse picture of every zone in the last frame (to see movement)
+        self._base_old = None       # the picture of the empty buttons from BEFORE the last 'new normal' (see _presence)
+        self._base_old_t = 0.0      # seconds since that 'new normal'
 
     # --- setup ---------------------------------------------------------------------------
     def set_buttons(self, specs):
@@ -136,6 +139,7 @@ class ButtonPanel:
         self._base, self._acc, self._acc_n = {}, {}, 0
         self._stuck, self._rebase = 0.0, False
         self._en_prev, self._resettle = {}, {}
+        self._base_old, self._base_old_t = None, 0.0
 
     # --- camera zones -----------------------------------------------------------------------
     def _zone(self, rect, gray, size):
@@ -227,16 +231,18 @@ class ButtonPanel:
             elif st.mode == "idle":
                 if here:
                     st.mode, st.t, st.gap = "holding", 0.0, 0.0
+                    print(f"[buttons] {s.name}: hold started (changed fraction {self._frac.get(s.name, 0):.2f})")
             elif st.mode == "holding":
                 if here:
                     st.gap = 0.0
                     st.t += dt
-                    if st.t >= s.hold_seconds():
+                    if st.t >= s.hold_seconds() + opt("BUTTON_FIRE_DELAY"):
                         st.mode, st.absent = "wait", 0.0
                         fired.append(s)
                 else:
                     st.gap += dt
                     if st.gap > opt("BUTTON_GAP_TOLERANCE"):
+                        print(f"[buttons] {s.name}: hold stopped after {st.t:.1f} s (hand gone)")
                         st.mode, st.t = "idle", 0.0
             elif st.mode == "wait":
                 st.absent = 0.0 if here else st.absent + dt
@@ -294,9 +300,28 @@ class ButtonPanel:
                 # The WHOLE picture changed: a body in the beam (shadow) or a new exposure. Nobody presses now, but the old
                 # picture of the empty buttons is kept: when the shadow leaves again, everything is as before. Only when
                 # the change stays, it becomes the new normal.
+                if self._base_old is not None:
+                    # A 'new normal' was taken a moment ago. If the picture now looks like the OLD empty buttons again, the
+                    # change was only an arm or a shadow (and the new 'normal' may even contain a hand): go back to the old one.
+                    self._base_old_t += self._dt
+                    ow = self._base_old.get("_witness")
+                    if self._base_old_t > opt("BUTTON_RESTORE_SECONDS"):
+                        self._base_old = None
+                    elif ow is not None and ow.shape == cur["_witness"].shape and \
+                            float((np.abs(cur["_witness"] - ow) > opt("BUTTON_DIFF_THR")).mean()) < 0.2:
+                        self._base, self._base_old, self._global_t = self._base_old, None, 0.0
+                        for s in self.specs:
+                            self.states[s.name] = _State()
+                            self.states[s.name].armed = True
+                        print("[buttons] the old picture of the empty buttons is back (it was only an arm / shadow): using it again")
+                        return pres
+                if self._global_t == 0.0:
+                    print("[buttons] the whole picture changed (arm, shadow or exposure): buttons paused")
                 self._global_t += self._dt
                 if self._global_t >= opt("BUTTON_GLOBAL_SECONDS"):
+                    self._base_old, self._base_old_t = self._base, 0.0
                     self._base, self._global_t = dict(cur), 0.0
+                    print(f"[buttons] the change stays for {opt('BUTTON_GLOBAL_SECONDS'):.1f} s: taking it as the new normal")
                 for s in self.specs:
                     if self.states[s.name].mode == "holding":
                         self.states[s.name].mode, self.states[s.name].t = "idle", 0.0
@@ -313,8 +338,19 @@ class ButtonPanel:
                     if frac is None:
                         self._base[name] = z
                     elif name == "_witness" or frac <= opt("BUTTON_PRESENT_FRAC"):
-                        a = opt("BUTTON_BASELINE_ALPHA")
-                        self._base[name] = self._base[name] + a * (z - self._base[name])   # follow slow drift
+                        # follow slow lighting drift. A zone that differs a good deal (more than ADAPT_FRAC, but not yet a hand)
+                        # is followed 10x slower: lighting drift still gets through in minutes, a hand covering 20-30 % of the
+                        # zone is not learned as 'empty' within the 2 s it takes to press.
+                        a = opt("BUTTON_BASELINE_ALPHA") * (1.0 if (name == "_witness" or frac <= opt("BUTTON_ADAPT_FRAC")) else 0.1)
+                        self._base[name] = self._base[name] + a * (z - self._base[name])
+                    if name != "_witness" and frac is not None and opt("BUTTON_ADAPT_FRAC") < frac <= opt("BUTTON_PRESENT_FRAC"):
+                        self._weak_t[name] = self._weak_t.get(name, 0.0) + self._dt         # something is there, but too little to count
+                        if self._weak_t[name] >= 2.0:
+                            self._weak_t[name] = 0.0
+                            print(f"[buttons] {name}: only {frac:.0%} of the button zone differs (needs {opt('BUTTON_PRESENT_FRAC'):.0%}): "
+                                  "weak contrast? (lighting, hand only half on the button)")
+                    else:
+                        self._weak_t[name] = 0.0
                     moving = self._moving(name, z)
                     if name != "_witness" and frac is not None and frac > opt("BUTTON_PRESENT_FRAC") and not moving:
                         pres[name] = True              # (a hand that is still moving does not press: it is just passing)

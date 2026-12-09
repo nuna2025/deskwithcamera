@@ -37,10 +37,12 @@ DEFAULTS = {
     "BUTTON_SETTLE": 1.5,           # after a screen change: wait this long (hands away!) ...
     "BUTTON_BASELINE_SECONDS": 0.5, # ... then take the picture of the empty buttons for this long
     "BUTTON_RELEASE": 0.6,          # the hand must be away this long before a button works again
-    "BUTTON_GAP_TOLERANCE": 0.3,    # the hand may flicker away this long without restarting the hold
-    "BUTTON_DIFF_THR": 40,          # gray-value difference (0..255) that counts as "changed"
-    "BUTTON_PRESENT_FRAC": 0.35,    # this fraction of the button zone must be changed = hand on the button
+    "BUTTON_GAP_TOLERANCE": 0.2,    # the hand may flicker away this long without restarting the hold
+    "BUTTON_FIRE_DELAY": 0.3,       # the ring is full, but the button fires only this much later: the camera sees a hand that is already gone for a moment, so you can still pull it away
+    "BUTTON_DIFF_THR": 28,          # gray-value difference (0..255) that counts as "changed" (was 40: a hand on a bright tile hardly differs from it)
+    "BUTTON_PRESENT_FRAC": 0.28,    # this fraction of the button zone must be changed = hand on the button (was 0.35)
     "BUTTON_ZONE_SHRINK": 0.2,      # detection zone = button shrunk by this fraction on every side
+    "BUTTON_ADAPT_FRAC": 0.08,      # the empty-button picture follows lighting drift only while less than this fraction of the zone differs (a hand covering 20-30 % must not be learned as 'empty')
     "BUTTON_BASELINE_ALPHA": 0.05,  # how fast the empty-button picture follows slow lighting changes
     "BUTTON_STUCK_SECONDS": 6.0,    # a fired button still sees a "hand" after this long: the empty-button picture is stale -> retake it
     "BUTTON_RESETTLE": 0.8,         # a button changed its look (SAVE dim <-> bright): wait this long, then learn the new look
@@ -48,6 +50,8 @@ DEFAULTS = {
                                     # by the dark projected color and often looks DARKER than the table
     "BUTTON_MOTION_THR": 5.0,       # gray levels per frame: a zone that changes faster than this is an arm passing by, not a press
     "BUTTON_GLOBAL_SECONDS": 2.5,   # whole picture different (body in the beam): no presses; after this long it becomes the new normal
+    "BUTTON_RESTORE_SECONDS": 20.0, # after such a 'new normal': if the old picture of the empty buttons comes back within this
+                                    # long (it was only an arm / shadow), the old one is used again at once
     "BUTTON_MOUSE": True,           # the mouse pointer also counts as a hand (testing on the laptop)
 }
 
