@@ -31,10 +31,10 @@ try:
 except ImportError:
     cv2 = None
 
-PREVIEW_WINDOW = "Oil painting   (B = empty table, N = new photo, T = stroke, C = color)"
+PREVIEW_WINDOW = "Oil painting   (B = empty table, N = new photo, T = stroke, C = color, D = mask)"
 CROP_INNER = 0.95            # cut off the table / paper edge around the photo
 PAINT_SIDE = 1440            # long side of the painting that is computed and SAVED (about 0.7 s)
-SHOW_DIM = 0.6              # brightness of the painting ON THE TABLE only (1.0 = unchanged); the saved file is not dimmed
+SHOW_DIM = 0.72              # brightness of the painting ON THE TABLE only (1.0 = unchanged); the saved file is not dimmed
 SHOW_SIDE = 960              # the copy shown on the table is scaled to this (the projector has only 1080 lines)
 REF_DELAY = 6.0              # seconds after the module starts until the empty-table picture is taken
 RESET_DELAY = 4.0            # ... after RESET / key B
@@ -42,7 +42,10 @@ REF_WINDOW = 2.5             # the empty-table picture is the MEDIAN of the last
 MAX_LONG_FRAC = 0.62         # a photo may be this long (fraction of the board width); cards are smaller
 EDGE_FRAC = 0.03             # a photo must stay this far (fraction of the width) from the left, right and bottom edge
 EMPTY_SECONDS = 1.0          # the table must be empty this long before the painting is shown
-AFTER_NEW_SECONDS = 1.0      # after NEW: ignore the table for a moment (the painting disappears from it)
+AFTER_NEW_SECONDS = 2.5      # after NEW: ignore the table for a moment (the painting disappears from it)
+BAD_SECONDS = 6.0             # a big crooked patch must stay this long before the empty-table picture is taken again
+OIL_MIN_DIFF = None         # None = like the other modules (35). Lower values find glare-washed parts of a photo, but also light/exposure
+OIL_OTSU_SCALE = None        # changes of the empty table (tried 20 / 0.25: the box then grew into a tilted shape up to the buttons)
 DASH_COLOR = config.BG_COLOR
 
 
@@ -69,8 +72,10 @@ class OilPainting(Module):
         self._empty_t = 0.0                   # seconds the table has been empty (phase ready)
         self._hold = 0.0                      # seconds to ignore the table (after NEW)
         self._giant_t = 0.0                   # seconds something table-sized has been seen
+        self._bad_t = 0.0                     # seconds a big crooked 'something' has stayed on the table (phase place)
         self._photo_box = None                # where the photo lay (board pixels): 'photo taken away' is checked there
         self._mask = None                     # what the detector sees (half-size), latest
+        self.show_mask = False                # key D: show it in the preview window
         self.source = None                    # cut-out photo (BGR), kept so STROKE / COLOR can paint it again
         self.frame = None                     # latest full camera frame (saved with the capture)
         self._ref_norm = None                 # brightness-independent copy of the empty-table picture
@@ -92,7 +97,7 @@ class OilPainting(Module):
 
     def handle_event(self, event, app):
         if event.type == pygame.KEYDOWN:
-            ch = {pygame.K_b: "b", pygame.K_n: "n", pygame.K_t: "t", pygame.K_c: "c"}.get(event.key)
+            ch = {pygame.K_b: "b", pygame.K_n: "n", pygame.K_t: "t", pygame.K_c: "c", pygame.K_d: "d"}.get(event.key)
             if ch:
                 self.key(ch)
 
@@ -107,6 +112,8 @@ class OilPainting(Module):
         elif ch == "c":
             self.color = (self.color + 1) % len(styles.COLOR_GRADES)
             self._repaint()
+        elif ch == "d":
+            self.show_mask = not self.show_mask          # what the detector sees (preview window)
 
     def start_reference(self, app=None, seconds=RESET_DELAY):
         """RESET / key B: forget the empty-table picture and take it again after `seconds` (hands away!)."""
@@ -193,6 +200,9 @@ class OilPainting(Module):
             return
         bw = self.board.shape[1]
         cards = self._detect()
+        if len(cards) > 1:                                  # small specks next to the photo (a lit corner, a shadow) are no second photo
+            biggest = max(c.size[0] for c in cards)
+            cards = [c for c in cards if c.size[0] >= 0.35 * biggest or biggest < 0.2 * bw]
         for c in cards:                                     # the photo lies in the middle and may be big
             c.flags = [f for f in c.flags if f not in ("crosses_center", "too_big")]
             if c.size[0] > MAX_LONG_FRAC * bw:
@@ -210,6 +220,15 @@ class OilPainting(Module):
                 self.start_reference(app, 3.0)
         else:
             self._giant_t = 0.0
+        # A big crooked patch that does not go away (the camera's exposure after our painting disappeared, a lasting shadow) is
+        # no photo and no hand: after a while the empty-table picture is taken again (4 s warning: 'Clear the table').
+        bad = self.phase == "place" and any(("too_big" in c.flags or "irregular" in c.flags) and c.size[0] > 0.3 * bw for c in cards)
+        self._bad_t = self._bad_t + dt if bad else 0.0
+        if self._bad_t >= BAD_SECONDS:
+            self._bad_t = 0.0
+            print("[oil painting] something big and crooked stays on the table: taking a new empty-table picture")
+            self.start_reference(app, RESET_DELAY)
+            return
         self.tracker.update(self.cards)
         self.photo = self.cards[0] if len(self.cards) == 1 else None
 
@@ -262,10 +281,10 @@ class OilPainting(Module):
             ref = cv2.resize(self.reference, half, interpolation=cv2.INTER_AREA)
             self._ref_norm = (self.reference.shape, ref, self._norm(ref))
         _, ref, ref_norm = self._ref_norm
-        cards, mask = detect_cards(self._norm(board), ref_norm, return_mask=True)
+        cards, mask = detect_cards(self._norm(board), ref_norm, return_mask=True, exposure="global", refine=None, min_diff=OIL_MIN_DIFF, otsu_scale=OIL_OTSU_SCALE)
         if cards:
             excl = cv2.dilate(mask, np.ones((31, 31), np.uint8))
-            cards, mask = detect_cards(self._norm(board, excl), self._norm(ref, excl), return_mask=True)
+            cards, mask = detect_cards(self._norm(board, excl), self._norm(ref, excl), return_mask=True, exposure="global", refine=None, min_diff=OIL_MIN_DIFF, otsu_scale=OIL_OTSU_SCALE)
         self._mask = mask
         for c in cards:                                     # back to board pixels
             c.box = c.box * 2.0
@@ -344,6 +363,12 @@ class OilPainting(Module):
         return img
 
     # --- header hint ---------------------------------------------------------------
+    def screen_title(self, app):
+        """Top right of the header: what is happening."""
+        if self.reference is None or self._ref_countdown > 0:
+            return "Empty table"
+        return {"place": "Place a photo", "ready": "Painting ready", "show": "Your painting"}.get(self.phase, self.title)
+
     def hint(self, app):
         """(text, mode) for the second header line."""
         if cv2 is None:
@@ -434,8 +459,20 @@ class OilPainting(Module):
             return
         try:
             img = self.board.copy()
+            if self.show_mask and self._mask is not None:
+                m = cv2.resize(self._mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+                img = cv2.addWeighted(img, 0.35, cv2.cvtColor(m, cv2.COLOR_GRAY2BGR), 0.65, 0)
             for c in self.cards:
-                cv2.polylines(img, [c.box.astype(np.int32)], True, (0, 0, 255) if c.flags else (255, 170, 60), 3)
+                col = (0, 0, 255) if c.flags else (255, 170, 60)
+                cv2.polylines(img, [c.box.astype(np.int32)], True, col, 3)
+                if c.flags:                                   # say WHY a photo is red
+                    cv2.putText(img, ",".join(c.flags), (int(c.center[0]) - 90, int(c.center[1])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+            if self._mask is not None and not self.show_mask:     # always: a small picture of what the detector sees (bottom right)
+                mw = img.shape[1] // 3
+                mh = int(self._mask.shape[0] * mw / self._mask.shape[1])
+                small = cv2.cvtColor(cv2.resize(self._mask, (mw, mh), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR)
+                cv2.rectangle(small, (0, 0), (mw - 1, mh - 1), (0, 255, 255), 2)
+                img[img.shape[0] - mh - 8:img.shape[0] - 8, img.shape[1] - mw - 8:img.shape[1] - 8] = small
             if self.result is not None:
                 r = self.result
                 s = 300 / max(r.shape[:2])
@@ -443,7 +480,7 @@ class OilPainting(Module):
                 img[10:10 + r.shape[0], img.shape[1] - 10 - r.shape[1]:img.shape[1] - 10] = r
             cv2.imshow(PREVIEW_WINDOW, img)
             k = cv2.waitKey(1) & 0xFF
-            ch = {ord("b"): "b", ord("n"): "n", ord("t"): "t", ord("c"): "c"}.get(k)
+            ch = {ord("b"): "b", ord("n"): "n", ord("t"): "t", ord("c"): "c", ord("d"): "d"}.get(k)
             if ch:
                 self.key(ch, app)
         except cv2.error:
