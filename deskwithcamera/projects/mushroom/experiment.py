@@ -12,6 +12,10 @@ Run from the project root (the folder with main.py):
 
 A session name can be shortened to a prefix. Sessions listed under --test are NEVER used for training.
 
+Add  --augment  to also train on rotated (90/180/270 deg) and darker/brighter copies of every training card
+(the test cards are never changed). Compare the two runs to see whether that fixes the weak spots
+(HOG: rotation, MobileNet: bright light).
+
 Two ways of testing:
   * Train/test split (--test given): the models learn from the training sessions only and are then
     scored on the test cards they have never seen. This is the realistic demo situation.
@@ -52,11 +56,30 @@ def _features(model, images):
     return {n: [model.features(f(im)) for im in images] for n, f in PERTURBATIONS.items()}
 
 
-def evaluate_split(model, train_imgs, train_labels, test_imgs, test_labels):
+AUGMENTS = [
+    lambda im: cv2.rotate(im, cv2.ROTATE_90_CLOCKWISE),
+    lambda im: cv2.rotate(im, cv2.ROTATE_180),
+    lambda im: cv2.rotate(im, cv2.ROTATE_90_COUNTERCLOCKWISE),
+    lambda im: _scale(im, 0.6, 0.6, 0.6),
+    lambda im: _scale(im, 1.4, 1.4, 1.4),
+]
+
+
+def _aug_features(model, images):
+    """For every image: the feature vectors of its augmented copies (training only)."""
+    return [[model.features(f(im)) for f in AUGMENTS] for im in images]
+
+
+def evaluate_split(model, train_imgs, train_labels, test_imgs, test_labels, augment=False):
     """Train on the training cards, score the test cards. Returns {perturbation: accuracy} and per-card results."""
     ytr = [label_to_int(l) for l in train_labels]
     yte = np.array([label_to_int(l) for l in test_labels])
-    model.fit_features([model.features(im) for im in train_imgs], ytr)
+    X = [model.features(im) for im in train_imgs]
+    if augment:
+        for fs, y in zip(_aug_features(model, train_imgs), ytr):
+            X += fs
+            ytr = list(ytr) + [y] * len(fs)
+    model.fit_features(X, ytr)
     feats = _features(model, test_imgs)
     acc, scores = {}, {}
     for n, fs in feats.items():
@@ -66,17 +89,23 @@ def evaluate_split(model, train_imgs, train_labels, test_imgs, test_labels):
     return acc, scores["original"]
 
 
-def evaluate_loo(model, images, labels):
+def evaluate_loo(model, images, labels, augment=False):
     """Leave-one-out: every card is judged by a model trained on all the other cards."""
     y = np.array([label_to_int(l) for l in labels])
     feats = _features(model, images)
+    aug = _aug_features(model, images) if augment else None
     hits = {n: [] for n in PERTURBATIONS}
     scores = np.full(len(images), np.nan)
     for i in range(len(images)):
         idx = [j for j in range(len(images)) if j != i]
         if len(set(y[idx])) < 2:
             continue
-        model.fit_features([feats["original"][j] for j in idx], y[idx])
+        X, yy = [feats["original"][j] for j in idx], list(y[idx])
+        if augment:                                  # copies of the held-out card are NOT used
+            for j in idx:
+                X += aug[j]
+                yy += [y[j]] * len(aug[j])
+        model.fit_features(X, yy)
         for n in PERTURBATIONS:
             s = model.score_features(feats[n][i])
             hits[n].append(int(s > 0) == y[i])
@@ -85,16 +114,16 @@ def evaluate_loo(model, images, labels):
     return {n: float(np.mean(h)) if h else float("nan") for n, h in hits.items()}, scores
 
 
-def run_model(model_id, split, test_mode):
+def run_model(model_id, split, test_mode, augment=False):
     tr_i, tr_l, te_i, te_l, te_n = split
     model = get_model(model_id)
     print(f"\n=== Model {model.id}: {model.name} ===")
     print(model.description)
     if test_mode:
-        acc, scores = evaluate_split(model, tr_i, tr_l, te_i, te_l)
+        acc, scores = evaluate_split(model, tr_i, tr_l, te_i, te_l, augment)
         what = "Test accuracy (unseen cards)"
     else:
-        acc, scores = evaluate_loo(model, te_i, te_l)
+        acc, scores = evaluate_loo(model, te_i, te_l, augment)
         what = "Leave-one-out accuracy"
     pred = scores > 0
     truth = np.array([l == "poisonous" for l in te_l])
@@ -122,6 +151,8 @@ def main():
     ap.add_argument("--data", help="data folder (default: projects/mushroom/data)")
     ap.add_argument("--train", nargs="+", metavar="SESSION", help="session(s) used for training")
     ap.add_argument("--test", nargs="+", metavar="SESSION", help="session(s) used ONLY for testing")
+    ap.add_argument("--augment", action="store_true",
+                    help="also train on rotated and darker/brighter copies of the training cards")
     ap.add_argument("--sessions", action="store_true", help="list saved sessions and exit")
     ap.add_argument("--list", action="store_true", help="list models and exit")
     args = ap.parse_args()
@@ -167,10 +198,12 @@ def main():
         if min(te_l.count("safe"), te_l.count("poisonous")) < 2:
             sys.exit("Need at least 2 cards of each kind. Save more sessions first (S key in the capture module).")
 
+    if args.augment:
+        print("Training with augmentation: + rotated (90/180/270 deg) and darker/brighter copies of every training card")
     results = {}
     for mid in ids:
         try:
-            results[mid] = run_model(mid, (tr_i, tr_l, te_i, te_l, te_n), test_mode)
+            results[mid] = run_model(mid, (tr_i, tr_l, te_i, te_l, te_n), test_mode, args.augment)
         except Exception as e:                       # e.g. PyTorch missing for model 2
             print(f"\n=== Model {mid} skipped: {e}")
 
