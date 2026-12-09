@@ -105,7 +105,7 @@ class App:
         hint, mode = msg if msg else mod.hint(self)
         if config.CAMERA_ENABLED and not self.camera.is_on:          # replaces the old "Cam: OFF" at the top left
             hint, mode = CAM_OFF_TEXT, "blink"
-        content = self.board.draw(surface, mod.area or self.project_title, mod.title, hint, mode)
+        content = self.board.draw(surface, mod.area or self.project_title, mod.screen_title(self), hint, mode)
         mod.draw(content, self)
         if mod.show_buttons:
             self.panel.draw(content, self)

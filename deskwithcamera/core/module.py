@@ -25,6 +25,11 @@ class Module:
     def draw(self, surf, app):
         """surf = area inside the frame. Coordinate (0, 0) is its top-left corner."""
 
+    def screen_title(self, app):
+        """Screen name at the top right of the header. By default the fixed `title`; a module overrides this to name what
+        is happening right now (e.g. "Step 1 · Teach"). Keep it short (about 20 letters)."""
+        return self.title
+
     def hint(self, app):
         """Explanation in the middle of the header: (text, mode). mode: "info" (normal), "blink" (the user has to act: blinks)."""
         return "", "info"
