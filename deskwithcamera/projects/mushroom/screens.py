@@ -79,16 +79,19 @@ def _expanded_quad(box, margin):
 
 
 def draw_result(surf, app, items, board_size):
-    """Step 2: items = [(box, center, side, confidence)] in board pixels. Ring around the card + label below it."""
+    """Step 2: items = [(box, center, side, confidence)] in board pixels. Ring around the card + label below it.
+    Returns (label rectangles, ring quads, ring width) in screen pixels: the camera must not take them for part of a card."""
     w, h = surf.get_size()
     draw_lower_bg(surf)
     bw, bh = board_size
     sx, sy = w / bw, h / bh
     ring_w = max(6, round(h * 0.011))
     font = app.board.font(h * 0.036, "Black")
+    pills, rings = [], []
     for box, center, side, conf in items:
         col = COLORS[side]
-        quad = _expanded_quad([(float(x) * sx, float(y) * sy) for x, y in box], round(h * 0.022))
+        quad = _expanded_quad([(float(x) * sx, float(y) * sy) for x, y in box], round(h * 0.010))   # ring sits close around the card
+        rings.append(quad)
         pygame.draw.polygon(surf, col, quad, ring_w)
         for p in quad:                                          # round the corners
             pygame.draw.circle(surf, col, (round(p[0]), round(p[1])), ring_w // 2)
@@ -97,9 +100,12 @@ def draw_result(surf, app, items, board_size):
         sym = round(ph * 0.45)
         pw = round(ph * 0.55) + sym + round(ph * 0.25) + txt.get_width() + round(ph * 0.45)
         pill = pygame.Rect(0, 0, pw, ph)
-        pill.midtop = (round(float(center[0]) * sx), round(max(p[1] for p in quad)) + round(h * 0.012))
+        # (gap to the ring: wide enough that the camera never joins ring and label into one big blob)
+        pill.midtop = (round(float(center[0]) * sx), round(max(p[1] for p in quad)) + round(h * 0.020))
         pill.clamp_ip(pygame.Rect(0, round(h * 0.2), w, h - round(h * 0.2)))
         pygame.draw.rect(surf, col, pill, border_radius=ph // 2)
+        pills.append(pill.copy())
         sym_x = pill.left + round(ph * 0.55)
         (draw_plus if side == "+" else draw_minus)(surf, (sym_x, pill.centery), sym, (255, 255, 255))
         surf.blit(txt, txt.get_rect(midleft=(sym_x + sym // 2 + round(ph * 0.25), pill.centery)))
+    return pills, rings, ring_w

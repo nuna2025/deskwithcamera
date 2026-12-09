@@ -18,6 +18,7 @@ OTSU_SCALE = 0.4                     # threshold = this fraction of Otsu (lower 
 MIN_DIFF = 35                        # smallest brightness difference to the empty table that counts
 REF_CLEAN_KERNEL_FRAC = 0.25         # cards already on the table when the reference is taken: median window = this fraction of the width
 REFERENCE_FRAMES = 10                # frames averaged for the empty-table picture
+MIN_TEACH_CARDS = 3                  # LEARN is possible when at least this many cards lie on EACH side (negative and positive)
 STABLE_FRAMES = 8                    # cards must stay still this many frames in a row
 STABLE_TOL_PX = 6                    # ... moving less than this (in board pixels)
 
@@ -31,5 +32,6 @@ MODEL_ID = 2                         # 1 = HSV + Linear SVM, 2 = MobileNetV2 + L
 
 # --- Learn & test flow ----------------------------------------------------------
 LEARN_USE_SAVED = True               # True = learn from the cards on the table AND all saved sessions; False = only the cards on the table
-OLD_CARD_TOL_FRAC = 0.04             # a card within this fraction of the width of a teaching card is still "a teaching card" in the test step
+RING_SHIFT_PX = (19, -20)              # the projected ring/label sit this many BOARD pixels (right, down) off the detected card, to make up for a
+                                     # projector/camera misalignment (ring too far left/down -> positive x, negative y). Nudge it in the app with keys 4 6 8 2.
 PREDICT_MOVE_TOL_FRAC = 0.025        # a card that moved less than this keeps its result (no new prediction)
