@@ -31,7 +31,7 @@ CARD_SIZE = 256                      # saved card images are CARD_SIZE x CARD_SI
 MODEL_ID = 2                         # 1 = HSV + Linear SVM, 2 = MobileNetV2 + LogReg, 3 = HOG + Linear SVM
 
 # --- Learn & test flow ----------------------------------------------------------
-LEARN_USE_SAVED = True               # True = learn from the cards on the table AND all saved sessions; False = only the cards on the table
+LEARN_USE_SAVED = False               # True = learn from the cards on the table AND all saved sessions; False = only the cards on the table
 RING_SHIFT_PX = (19, -20)              # the projected ring/label sit this many BOARD pixels (right, down) off the detected card, to make up for a
                                      # projector/camera misalignment (ring too far left/down -> positive x, negative y). Nudge it in the app with keys 4 6 8 2.
 PREDICT_MOVE_TOL_FRAC = 0.025        # a card that moved less than this keeps its result (no new prediction)
