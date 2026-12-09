@@ -43,6 +43,8 @@ except ImportError:
 
 DEV_BUTTONS = False                           # True = METHOD / RECORD buttons on the table (for users they are not needed)
 SAVE_CAPTURES = True                          # every time a NEW number is shown: save the table picture (data/captures/...)
+ZOOM_EVERY = 0.6          # seconds between two tile searches for hands the quick search missed
+ZOOM_KEEP = 0.8           # a hand found by the tile search counts for this long
 PREVIEW_WINDOW = "Finger counting   (V = video session, F = redo, X = mark)"
 METHODS = ("Landmarks", "Model")
 TEXT_COLOR = config.BG_COLOR                  # dark blue on the cream surface (same as the other modules)
@@ -82,6 +84,9 @@ class FingerCounting(Module):
         self._err_printed = False
         self._frame = None
         self._raw_hands = []                  # the hands (with points) of the last picture: key W saves them
+        self._zoom = (0.0, [])                # (time, hands) found by the slow tile search (second chance, own thread)
+        self._zoom_busy = False
+        self._zoom_t = 0.0
         self.dark = START_DARK
         self._fg = TEXT_COLOR
         self.vs = None                        # recording session (key V), None = not recording a video
@@ -282,6 +287,7 @@ class FingerCounting(Module):
                 print(f"[fingers] detection failed: {e}")
                 self._err_printed = True
             return
+        found = self._with_second_chance(frame, found, now)
         on_table = []
         self.in_buttons = False
         top = opt("HUD_FRAC")                                              # the button row: the band above the table area
@@ -309,6 +315,31 @@ class FingerCounting(Module):
             self.shown = common
         if self._preview_on:
             self._show_preview(app, on_table)
+
+    def _with_second_chance(self, frame, found, now):
+        """MediaPipe shrinks the whole picture to a small square to find hands, so a SECOND (or small) hand is easily missed
+        while one hand is already tracked. When fewer than 2 hands are found, a slower search over overlapping tiles
+        (the hands are relatively bigger there) runs in its own thread about every half second; the hands it finds are added
+        for a moment (when they are not the same hand as one already found)."""
+        if len(found) < 2 and not self._zoom_busy and now - self._zoom_t > ZOOM_EVERY:
+            self._zoom_busy, self._zoom_t = True, now
+            fr = frame.copy()
+
+            def job():
+                try:
+                    self._zoom = (time.time(), self.tracker.detect_zoom(fr))
+                except Exception as e:
+                    print(f"[fingers] tile search failed: {e}")
+                finally:
+                    self._zoom_busy = False
+            threading.Thread(target=job, daemon=True).start()
+        t, extra = self._zoom
+        if len(found) < 2 and extra and now - t < ZOOM_KEEP:
+            found = list(found)
+            for zh in extra:
+                if all(H._d(zh.pts[0], f.pts[0]) > 0.5 * H.palm_size(f.pts) for f in found):
+                    found.append(zh)
+        return found
 
     def _save_capture(self, frame, hands, app, shown):
         """A new number is on the table: save what the camera saw (own thread, the table does not stutter).
@@ -367,6 +398,16 @@ class FingerCounting(Module):
         return dict(count=count, tips=[tuple(tips[i]) for i in marked])
 
     # --- header hint ---------------------------------------------------------------
+    def screen_title(self, app):
+        """Top right of the header: what is happening."""
+        if self.vs is not None:
+            return "Recording video"
+        if self.rec is not None:
+            return "Recording hands"
+        if not self.tracker.ready and self.tracker.status != "error":
+            return "Loading ..."
+        return f"Counting · {METHODS[self.method]}"
+
     def hint(self, app):
         if cv2 is None:
             return "OpenCV missing", "warn"
