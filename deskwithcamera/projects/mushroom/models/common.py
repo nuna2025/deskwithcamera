@@ -34,6 +34,32 @@ def white_normalize(img, ring_frac=0.06, target=235):
     return np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
 
+def _affine(img, ang=0.0, sc=1.0, dx=0.0, dy=0.0):
+    import cv2
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, sc)
+    M[:, 2] += (dx * w, dy * h)
+    return cv2.warpAffine(img, M, (w, h), borderValue=(255, 255, 255), flags=cv2.INTER_LINEAR)
+
+
+def _gain(img, g):
+    return np.clip(img.astype(np.float32) * g, 0, 255).astype(np.uint8)
+
+
+# Extra copies of every TEACHING card (never of test cards): the same card a little turned, shifted, brighter, ... - so the model does
+# not learn the exact brightness, position or noise of the 8 teaching photos. The colour (hue) is never changed.
+AUGMENT_OPS = (
+    lambda im, r: _affine(im, ang=r.uniform(-10, 10)),
+    lambda im, r: _gain(im, r.uniform(0.75, 1.25)),
+    lambda im, r: _affine(im, dx=r.uniform(-0.05, 0.05), dy=r.uniform(-0.05, 0.05)),
+    lambda im, r: im[:, ::-1].copy(),
+    lambda im, r: (255.0 * np.power(im.astype(np.float32) / 255.0, r.uniform(0.75, 1.35))).astype(np.uint8),
+    lambda im, r: _affine(im, sc=r.uniform(0.92, 1.08)),
+    lambda im, r: _gain(im, r.uniform(0.93, 1.07, 3)),
+    lambda im, r: __import__("cv2").GaussianBlur(im, (0, 0), r.uniform(0.5, 1.5)),
+)
+
+
 class CardModel:
     """Base class. A model = feature extractor + small classifier.
 
@@ -67,9 +93,17 @@ class CardModel:
         self.clf = self.make_classifier().fit(np.asarray(X), np.asarray(y))
         return self
 
-    def fit(self, images, labels):
+    def fit(self, images, labels, augment=0, seed=0):
+        """augment = number of extra (changed) copies per teaching card, 0 = none."""
         X = [self.features(i) for i in images]
-        return self.fit_features(X, [label_to_int(l) for l in labels])
+        y = [label_to_int(l) for l in labels]
+        if augment:
+            rng = np.random.default_rng(seed)
+            for im, lab in zip(images, y):
+                for j in range(augment):
+                    X.append(self.features(AUGMENT_OPS[j % len(AUGMENT_OPS)](im, rng)))
+                    y.append(lab)
+        return self.fit_features(X, y)
 
     def score_features(self, x):
         """Signed score: > 0 means poisonous. The size is the confidence (margin)."""

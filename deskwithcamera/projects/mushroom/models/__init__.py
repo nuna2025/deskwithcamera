@@ -3,6 +3,7 @@
     1  HSV histogram + Linear SVM          (color only, explainable)
     2  MobileNetV2 embedding + Logistic reg. (shape + color, needs PyTorch)
     3  HOG + Linear SVM                    (shape only, control)
+    4  MobileNetV2 embedding + Linear SVM  (shape + color, needs PyTorch)
 
     from projects.mushroom.models import get_model, list_models
     model = get_model(1)
@@ -17,6 +18,7 @@ _REGISTRY = {
     1: ("projects.mushroom.models.hsv_svm", "HsvSvm"),
     2: ("projects.mushroom.models.mobilenet_lr", "MobileNetLogReg"),
     3: ("projects.mushroom.models.hog_svm", "HogSvm"),
+    4: ("projects.mushroom.models.mobilenet_svm", "MobileNetSvm"),
 }
 
 
