@@ -148,7 +148,7 @@ class Board:
         # right: screen name; one letter sticks out to the right of the frame
         r_right = pygame.Rect(fr.right, 0, 0, 0)
         if right:
-            big = self.font(f * opt("RIGHT_SCALE"), config.HEADER_WEIGHT)
+            big = self.font(max(8, f * opt("RIGHT_SCALE") - opt("RIGHT_SIZE_MINUS")), config.HEADER_WEIGHT)
             ref = self.font(f, config.HEADER_WEIGHT)             # the end position stays where it was (set by the normal size)
             x = min(fr.right + ref.size(right[-1])[0], screen.get_width() - safe)
             r_right = put(big, right, config.CAM_ON_COLOR, x, "topright")
