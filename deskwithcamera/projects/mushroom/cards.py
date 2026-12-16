@@ -14,6 +14,11 @@ import numpy as np
 from core.opts import opt
 from projects.mushroom import settings as cfg
 
+# Things that are NOT cards but look like one when the camera moved or its exposure changed (can be overridden in settings.py)
+TABLE_SHORT_FRAC = getattr(cfg, "TABLE_SHORT_FRAC", 0.30)      # blob whose SHORT side is longer than this x board width = the table itself (a half or all of it)
+TABLE_CHANGED_FRAC = getattr(cfg, "TABLE_CHANGED_FRAC", 0.35)  # more than this part of the table differs from the empty-table picture = picture is stale
+STRIP_RATIO = getattr(cfg, "STRIP_RATIO", 4.0)                 # too-big blob longer than this x its short side = leftover strip of the table
+
 
 @dataclass
 class Card:
@@ -46,9 +51,15 @@ def order_box(pts):
     return np.roll(pts, -start, axis=0)
 
 
-def detect_cards(board, reference, board_size=None, return_mask=False, ignore_mask=None, exposure="blocks", legacy=False, refine="skirt", min_diff=None, otsu_scale=None):
+def detect_cards(board, reference, board_size=None, return_mask=False, ignore_mask=None, exposure="blocks", legacy=False, refine="skirt", min_diff=None, otsu_scale=None, table_flag=False, card_area=None):
     """Find all cards on the board. Returns a list of Card (flagged ones included).
     With return_mask=True returns (cards, mask) - the mask is what the detector 'sees' (for debugging).
+    table_flag=True: a blob whose SHORT side is already longer than the longest card can be (MAX_LONG_FRAC) is no card, no hand
+    and no pair of touching cards: it is the table itself (a whole half of it, or all of it, because the camera moved or its
+    exposure changed). It gets the flag "table" and the caller throws it away - it is never offered as a card.
+    card_area = area of one card in board pixels, if known (None = a typical card). With table_flag, a blob bigger than about two cards
+    is cleaned up like an odd blob: only what is really BRIGHT stays (two cards that hang together through a patch of table that
+    merely differs from the empty-table picture are separated again).
     ignore_mask = picture of the board's size, > 0 where WE project something (the rings and result labels of step 2):
     the camera would otherwise take it for part of a card (and join neighbouring cards into one huge blob)."""
     bw, bh = board_size or (board.shape[1], board.shape[0])
@@ -96,6 +107,7 @@ def detect_cards(board, reference, board_size=None, return_mask=False, ignore_ma
         mask[:, :em] = 0
         mask[:, bw - em:] = 0
         mask[bh - em:, :] = 0
+    changed = float((mask[hud_px:] > 0).mean())               # how much of the table differs from the empty-table picture (before any clean-up)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     # fill holes: dark artwork surrounded by the bright paper margin must count as part of the card
     outer, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -110,23 +122,30 @@ def detect_cards(board, reference, board_size=None, return_mask=False, ignore_ma
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cards = []
     kept = np.zeros_like(mask)                                # what is left after the clean-up: the mask we report
-    work = []
+    work = []                                                 # (contour, comes_from_a_table_blob)
+    table_blobs = []                                          # blobs bigger than any card in BOTH directions: the table itself
+    typical = card_area if card_area else (0.09 * bw) ** 2
     for cnt in contours:
+        (_, _), (w0, h0), _ = cv2.minAreaRect(cnt)
+        is_table = bool(table_flag and not legacy and min(w0, h0) > TABLE_SHORT_FRAC * bw)
+        if is_table:
+            table_blobs.append(cnt)
         if refine == "skirt" and not legacy:
-            (_, _), (w0, h0), _ = cv2.minAreaRect(cnt)
-            if max(w0, h0) > cfg.MAX_LONG_FRAC * bw or cv2.contourArea(cnt) / max(w0 * h0, 1.0) < cfg.MIN_FILL:
+            big_blob = bool(table_flag and cv2.contourArea(cnt) > 2.2 * typical)       # (much bigger than a card, even if it looks 'solid')
+            if is_table or big_blob or max(w0, h0) > cfg.MAX_LONG_FRAC * bw or cv2.contourArea(cnt) / max(w0 * h0, 1.0) < cfg.MIN_FILL:
                 # odd blob (a band along the HUD, a stale-reference patch that hangs on a card): keep only what is really
                 # bright inside it. Used ONLY here: on a bright / overexposed table the paper hardly differs in brightness.
                 bm = np.zeros_like(mask)
                 cv2.drawContours(bm, [cnt], -1, 255, thickness=cv2.FILLED)
-                sub = cv2.morphologyEx(_keep_lit(bm, board, hud_px), cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+                sub = cv2.morphologyEx(_keep_lit(bm, board, hud_px, local=big_blob), cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
                 subs, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 subs = [c for c in subs if min(cv2.minAreaRect(c)[1]) >= cfg.MIN_SHORT_FRAC * bw]
                 if subs:
-                    work.extend(subs)
+                    work.extend((c, is_table) for c in subs)
                     continue
-        work.append(cnt)
-    for cnt in work:
+        if not is_table:
+            work.append((cnt, False))
+    for cnt, from_table in work:
         if refine == "texture":
             cnt = _refine_texture(cnt, diff, gray, thr, k)
         elif refine == "skirt" and not legacy:
@@ -153,8 +172,21 @@ def detect_cards(board, reference, board_size=None, return_mask=False, ignore_ma
         if (not legacy and "irregular" in flags and "too_big" not in flags and
                 (box[:, 0].min() < ez or box[:, 0].max() > bw - ez or box[:, 1].max() > bh - ez)):
             continue
+        if table_flag and not legacy and "too_big" in flags and long > STRIP_RATIO * short:
+            continue                                          # a long thin strip (edge of a bright table region): cards are never that slim
+        if from_table and flags:
+            continue                                          # a leftover strip / patch of the table, not a card
         cv2.drawContours(kept, [cnt], -1, 255, thickness=cv2.FILLED)
         cards.append(Card(box, (cx, cy), (long, short), angle, area, "-" if cx < bw / 2 else "+", flags))
+    if table_flag and not legacy and changed > TABLE_CHANGED_FRAC and not table_blobs:
+        # no single table-size blob (the exposure matching broke it into pieces), but far too much of the table changed
+        cards.append(Card(order_box(np.array([[0, hud_px], [bw, hud_px], [bw, bh], [0, bh]], np.float32)), (bw / 2, (bh + hud_px) / 2),
+                          (float(bw), float(bh - hud_px)), 0.0, float(bw * (bh - hud_px)), "-", ["table"]))
+    for cnt in table_blobs:                                   # reported (flag "table") so that the caller knows: the empty-table picture is stale
+        (cx, cy), (w, h), angle = cv2.minAreaRect(cnt)
+        cv2.drawContours(kept, [cnt], -1, 255, thickness=cv2.FILLED)
+        cards.append(Card(order_box(cv2.boxPoints(((cx, cy), (w, h), angle))), (cx, cy), (max(w, h), min(w, h)), angle,
+                          cv2.contourArea(cnt), "-" if cx < bw / 2 else "+", ["table"]))
     return (cards, kept) if return_mask else cards
 
 
@@ -171,7 +203,7 @@ def has_art(board, box, min_std=10.0, shrink=0.6):
     return vals.size < 50 or float(vals.std()) >= min_std
 
 
-def _keep_lit(mask, board, hud_px):
+def _keep_lit(mask, board, hud_px, local=False):
     """Only what is really BRIGHT (card paper) can be a card. Parts of the table that merely differ from the empty-table
     picture (a stale reference, the glow of the buttons below the HUD line, a soft shadow when the reference was taken) are
     dark like the rest of the table: they are cut away, even when they hang together with a card. The dark frame / dark
@@ -179,6 +211,13 @@ def _keep_lit(mask, board, hud_px):
     gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
     tb = float(np.median(gray[hud_px::4, ::4]))               # typical table brightness (cards cover only a small part)
     bt = tb + max(25.0, 0.18 * (255.0 - tb))
+    if local:                                                 # a big blob: card paper is clearly brighter than whatever hangs on it
+        vals = gray[(mask > 0) & (gray > bt)]                  # (among the pixels that already count as lit: dark artwork must not decide)
+        if vals.size > 100:
+            ot, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            hi, lo = vals[vals > ot], vals[vals <= ot]
+            if hi.size > 50 and lo.size > 50 and float(hi.mean() - lo.mean()) > 40:
+                bt = max(bt, float(ot))
     lit = ((gray > bt) & (mask > 0)).astype(np.uint8) * 255
     lit = cv2.morphologyEx(lit, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     outer, _ = cv2.findContours(lit, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
