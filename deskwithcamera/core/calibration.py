@@ -24,6 +24,7 @@ class Calibration:
         self.H = None            # camera pixel -> normalized coordinates
         self.cam_size = None     # camera resolution at calibration time (w, h)
         self.rms = None          # root-mean-square error (pixels inside the frame)
+        self.frame_ref = None    # where the camera saw the frame line right after calibrating: {side: [err, tilt]} (for the "camera moved?" check)
 
     @property
     def ok(self):
@@ -33,9 +34,10 @@ class Calibration:
         self.H = np.asarray(H, dtype=float)
         self.cam_size = (int(cam_size[0]), int(cam_size[1]))
         self.rms = float(rms)
+        self.frame_ref = None
 
     def clear(self):
-        self.H = self.cam_size = self.rms = None
+        self.H = self.cam_size = self.rms = self.frame_ref = None
 
     @staticmethod
     def _apply(M, x, y):
@@ -59,7 +61,7 @@ class Calibration:
     # --- Save / load ---------------------------------------------------------
     def save(self):
         with open(self.path, "w", encoding="utf-8") as f:
-            json.dump({"H": self.H.tolist(), "cam_size": self.cam_size, "rms": self.rms}, f, indent=2)
+            json.dump({"H": self.H.tolist(), "cam_size": self.cam_size, "rms": self.rms, "frame_ref": self.frame_ref}, f, indent=2)
 
     @classmethod
     def load(cls, path=CALIB_FILE):
@@ -68,6 +70,7 @@ class Calibration:
             with open(path, encoding="utf-8") as f:
                 d = json.load(f)
             c.set(d["H"], d["cam_size"], d["rms"])
+            c.frame_ref = d.get("frame_ref")
         except (OSError, KeyError, ValueError):
             c.clear()
         return c

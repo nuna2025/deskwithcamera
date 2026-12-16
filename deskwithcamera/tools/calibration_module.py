@@ -15,6 +15,7 @@ import pygame
 import config
 from core.module import Module
 from core.shapes import draw_text
+from core import camera_check
 
 try:
     import cv2
@@ -39,7 +40,6 @@ def marker_layout(w, h):
 
 class CalibrationModule(Module):
     title = "Calibration"
-    show_home = False            # no HOME button here: it would cover marker 0
 
     def __init__(self):
         self.state = "search"            # "search" | "done"
@@ -49,6 +49,8 @@ class CalibrationModule(Module):
         self._size = (0, 0)
         self._last_corners = None
         self._last_ids = None
+        self.reason = ""                 # shown while searching, e.g. "The camera was moved" (set by the app)
+        self._ref_wait = 0.0             # after a calibration: wait, then note where the camera sees the frame line (reference for the "moved?" check)
         self._preview_on = config.CAMERA_PREVIEW
         self._dict = self._detector = None
         if cv2 is not None:
@@ -61,6 +63,8 @@ class CalibrationModule(Module):
     def on_enter(self, app):
         self.state = "done" if app.calib.ok else "search"
         self._samples.clear()
+        if self.state == "done":
+            self.reason = ""
 
     def on_exit(self, app):
         if cv2 is not None and self._preview_on:
@@ -72,6 +76,7 @@ class CalibrationModule(Module):
     def handle_event(self, event, app):
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
             self.state = "search"
+            self.reason = ""
             self._samples.clear()
 
     # --- Marker images -------------------------------------------------------
@@ -109,6 +114,14 @@ class CalibrationModule(Module):
         if frame is None:
             self.found = 0
             return
+        if self.state == "done" and self._ref_wait > 0:
+            self._ref_wait -= dt
+            if self._ref_wait <= 0 and self._size[0] > 0:
+                dev = camera_check.frame_deviation(frame, app.calib.H, self._size, config.LINE_WIDTH)
+                if dev and len(dev) >= 3:
+                    app.calib.frame_ref = {k: [float(e), float(t)] for k, (e, t) in dev.items()}
+                    app.calib.save()
+                    print("[calibration] frame position noted: " + ", ".join(f"{k} {e * 100:+.1f}%" for k, (e, t) in sorted(dev.items())))
         if self.state == "search":
             found = self._detect(frame)
             self.found = len(found)
@@ -145,6 +158,7 @@ class CalibrationModule(Module):
         app.calib.set(H, (frame.shape[1], frame.shape[0]), rms)
         app.calib.save()
         self.state = "done"
+        self._ref_wait = 1.0
         self._samples.clear()
         print(f"[calibration] OK  rms = {rms:.2f} px  (saved to: {app.calib.path})")
 
@@ -190,3 +204,5 @@ class CalibrationModule(Module):
         else:
             draw_text(surf, big, f"Searching markers {self.found}/4", (w // 2, h // 2 - h * 0.03))
             draw_text(surf, small, "Camera must see the whole frame", (w // 2, h // 2 + h * 0.06))
+            if self.reason:
+                draw_text(surf, small, self.reason, (w // 2, h // 2 - h * 0.13), config.CAM_OFF_COLOR)

@@ -15,6 +15,7 @@ from core import theme as themes
 from core.board import Board, compute_layout
 from core.buttons import ButtonPanel, ButtonSpec
 from core.calibration import Calibration
+from core.camera_check import CameraWatch
 from core.camera import Camera
 from core.sound import play_startup
 
@@ -23,6 +24,11 @@ try:
 except ImportError:                       # OpenCV missing: no hand detection, the mouse still works
     vision = None
 
+PRE_WAIT_MAX = 10.0                                 # seconds at most that the first camera picture may take at program start
+PRE_CHECK_MAX = 4.0                                 # seconds at most that the check before a module starts may take
+CAMERA_LOST_TEXT = "The camera does not see the projector screen: please check the camera"
+CAMERA_MOVED_TEXT = "The camera was moved too far: please start this module again (it calibrates by itself)"
+CHECKING_TEXT = "Checking the camera ..."
 CAM_OFF_TEXT = "Cam OFF: the camera is not working, so nothing can be recognized yet"
 
 WIN_MODES = {"extend": "/extend", "external": "/external",
@@ -69,6 +75,15 @@ class App:
         self.camera = Camera()
         self.calib = Calibration.load()      # shared by all modules: app.calib
         self.screen = None
+        self.watch = CameraWatch()           # notices when the camera was moved since the calibration
+        self.camera_moved = False            # the camera moved so far that the modules cannot work: a notice at the top asks for a new calibration
+        self._return_index = None            # module to go back to after an automatic re-calibration (only done right when a module starts)
+        self._return_t = 0.0
+        self._no_auto = False                # no second automatic re-calibration for this module (never loop)
+        self._pre = False                    # the camera is checked before a module starts (the module is not running yet)
+        self._pre_t = 0.0                    # seconds of looking (only counted while the camera delivers pictures)
+        self._pre_wait = 0.0                 # seconds waiting for the first camera picture
+        self._booted = False                 # the first module has been started (at program start the camera is still opening)
 
     @property
     def module(self):
@@ -83,9 +98,74 @@ class App:
         self.running = False
 
     def _enter(self):
-        """Start the current module and set up its buttons (HOME is added automatically)."""
+        """Start the current module. Before that (every module, also at program start) the camera is checked once - see _pre_check."""
+        cal = self._calibration_index()
+        waits = self.camera.is_on or not self._booted        # (right at program start the camera is only just opening: wait for it)
+        self._booted = True
+        if (cal is not None and self.index != cal and config.CAMERA_ENABLED and waits
+                and self.calib.ok and self.watch.enabled):
+            self._pre, self._pre_t, self._pre_wait = True, 0.0, 0.0
+            self.panel.navy_reset_sampling()
+            self.watch.reset()
+            self.panel.set_buttons([])
+            return
+        self._start_module()
+
+    def _start_module(self):
+        """The module starts now (buttons, on_enter). From here on nothing is calibrated by itself any more."""
+        self._pre = False
+        self.panel.navy_finish()                              # (the table was empty and navy while the camera was checked: measure the navy)
+        self.watch.reset()
+        if self.module.show_buttons and self.module.capture_buttons(self) is not None:
+            self.panel.request_capture()                      # every module that lists its buttons: one quick picture of them on the empty table
         self.module.on_enter(self)
         self.refresh_buttons()
+
+    def _pre_check(self, dt):
+        """Before a module starts: is the camera where the calibration says? Not clearly moved -> the module starts at once.
+        Moved so far that the module could not work -> calibrate again by itself, then come back (once). The camera does not see the
+        projector screen at all -> the module starts and the notice shows (a calibration is impossible then)."""
+        frame = self.camera.latest()
+        if frame is None:
+            self._pre_wait += dt
+            if self._pre_wait > PRE_WAIT_MAX:
+                print("[camera] no camera picture yet: the module starts without the check")
+                self._start_module()
+            return
+        self._pre_t += dt
+        lay = compute_layout(*self.screen.get_size())
+        res = self.watch.update(dt, frame, self.calib.H, lay.inner.size, self.calib.frame_ref)
+        sides = len(self.watch.last or {})
+        if res == "moved":
+            self._calibrate_first("The camera was moved: calibrating again - keep the table clear")
+        elif self.watch.verdict == "ok":
+            self._report_check("ok")
+            self._start_module()
+        elif self.watch.lost or self._pre_t > PRE_CHECK_MAX:
+            if sides >= 3:                                    # (three sides of the frame found, none clearly off: nothing to do)
+                self._report_check("no clear result")
+                self._start_module()
+            else:                                             # the frame is not (fully) where the old calibration looks: a new calibration
+                self._report_check("the frame is not in the picture where it should be")  # decides - it also says if the camera cannot see the whole screen
+                self._calibrate_first("The camera does not see the whole projector screen: it has to see the whole frame")
+
+    def _report_check(self, what):
+        rel = self.watch.last or {}
+        worst = max([max(abs(e), abs(t)) for e, t in rel.values()] or [0.0]) * 100
+        print(f"[camera] check before '{self.module.title}': {what} (largest deviation {worst:.1f} %, sides found {len(rel)}/4, "
+              f"calibrates again above {self.watch.tol * 100:.0f} %)")
+
+    def _calibrate_first(self, reason):
+        """The camera is not where the calibration says: calibrate again before the module starts, then come back (once)."""
+        if self._no_auto:                                     # it was done a moment ago and the check still fails: the module starts, the notice says why
+            self.camera_moved = True
+            self._start_module()
+            return
+        cal = self._calibration_index()
+        self._return_index, self._return_t = self.index, 0.0
+        self.calib.clear()                                    # (in memory only: the file is replaced when it succeeds)
+        self.switch(cal)                                      # (the module was never started: switch() does not "exit" it)
+        self.modules[cal].reason = reason
 
     def refresh_buttons(self):
         """(Re)build the buttons of the current module - a module calls this when its buttons change (e.g. a new step)."""
@@ -95,16 +175,31 @@ class App:
             if self.home_index is not None and self.index != self.home_index and mod.show_home:
                 specs.append(ButtonSpec("home", "HOME", lambda app: app.go_home(), "left"))
             specs += list(mod.buttons(self))
-        self.panel.set_buttons(specs)
+        cap = None
+        if mod.show_buttons and self.panel.capture_wanted:
+            extra = mod.capture_buttons(self)
+            if extra is not None:
+                cap = [sp for sp in specs if sp.name == "home"] + list(extra)
+                if not cap:
+                    cap = None
+        self.panel.set_buttons(specs, cap)
 
     # --- Drawing (also used by tests) ----------------------------------------
     def render(self, surface):
         mod = self.module
         themes.apply(mod.theme or themes.DARK)
+        if self._pre:                                                    # camera check before the module starts: only the frame and the title
+            self.board.draw(surface, mod.area or self.project_title, mod.screen_title(self), CHECKING_TEXT, "info")
+            return
         msg = self.panel.message() if mod.show_buttons else None
         hint, mode = msg if msg else mod.hint(self)
         if config.CAMERA_ENABLED and not self.camera.is_on:          # replaces the old "Cam: OFF" at the top left
             hint, mode = CAM_OFF_TEXT, "blink"
+        if mod.title != "Calibration" and self.calib.ok and config.CAMERA_ENABLED and self.camera.is_on:
+            if getattr(self.watch, "lost", False):                                          # the camera cannot see the screen: not even a calibration is possible
+                hint, mode = CAMERA_LOST_TEXT, "blink"
+            elif self.camera_moved:
+                hint, mode = CAMERA_MOVED_TEXT, "blink"
         content = self.board.draw(surface, mod.area or self.project_title, mod.screen_title(self), hint, mode)
         mod.draw(content, self)
         if mod.show_buttons:
@@ -115,7 +210,11 @@ class App:
         if vision is None or not self.calib.ok or not self.camera.is_on:
             return None
         frame = self.camera.latest()
-        return None if frame is None else vision.board_gray(frame, self.calib.H)
+        if frame is None:
+            return None
+        bgr, gray = vision.board_bgr_gray(frame, self.calib.H)
+        self.panel.last_bgr = bgr                          # (colour: only for the statistics of the button presses)
+        return gray
 
     def update_buttons(self, dt):
         mod = self.module
@@ -156,9 +255,45 @@ class App:
         new_index %= len(self.modules)
         if new_index == self.index:
             return
-        self.module.on_exit(self)
+        self.watch.reset()
+        if not self._pre:                                    # (a module that was never started is not left)
+            self.module.on_exit(self)
+        self._pre = False
+        self._no_auto = False
         self.index = new_index
+        if new_index == self._calibration_index():
+            self.camera_moved = False                # the person is calibrating: the notice has done its job
         self._enter()
+
+    # --- Camera moved? -------------------------------------------------------
+    def _calibration_index(self):
+        return next((i for i, m in enumerate(self.modules) if m.title == "Calibration"), None)
+
+    def _watch_camera(self, dt):
+        """While a module runs nothing is calibrated by itself. Only if the camera moved so far that the module cannot go on,
+        a notice appears at the top (the camera not seeing the screen at all is shown by the same look: .watch.lost)."""
+        cal = self._calibration_index()
+        if cal is None or not config.CAMERA_ENABLED or self._pre:
+            return
+        if self.index == cal:
+            if self._return_index is not None and self.calib.ok:        # automatic calibration done: back to where we were
+                self._return_t += dt
+                if self._return_t > 2.5:
+                    back, self._return_index, self._return_t = self._return_index, None, 0.0
+                    self.switch(back)
+                    self._no_auto = True                                 # (if it still looks off, only the notice - no loop)
+            return
+        if not self.calib.ok or not self.camera.is_on or self.panel.busy():
+            return
+        frame = self.camera.latest()
+        lay = compute_layout(*self.screen.get_size())
+        res = self.watch.update(dt, frame, self.calib.H, lay.inner.size, self.calib.frame_ref)
+        if self.camera_moved and self.watch.verdict == "ok":
+            self.camera_moved = False                                    # the camera is back where it was
+            self.watch.reset()
+        if res == "moved":
+            self.camera_moved = True
+            print("[calibration] the camera moved a lot since the calibration: notice shown")
 
     # --- Main loop -----------------------------------------------------------
     def run(self):
@@ -177,6 +312,10 @@ class App:
                 elif e.type == pygame.KEYDOWN:
                     if e.key == pygame.K_ESCAPE:
                         self.running = False
+                    elif e.key == pygame.K_F1:                    # the last button press was NOT a hand (for the statistics)
+                        self.panel.mark_last("false")
+                    elif e.key == pygame.K_F2:                    # ... it WAS a real hand
+                        self.panel.mark_last("real")
                     elif e.key in (pygame.K_RIGHT, pygame.K_TAB):
                         self.switch(self.index + 1)
                     elif e.key == pygame.K_LEFT:
@@ -187,11 +326,19 @@ class App:
                         n = e.key - pygame.K_1
                         if n < len(self.modules):
                             self.switch(n)
-                self.module.handle_event(e, self)
-            self.module.update(dt, self)
-            self.update_buttons(dt)
+                if not self._pre:
+                    self.module.handle_event(e, self)
+            if self._pre:
+                self.panel.navy_sample(self._board_gray(), dt)
+                self._pre_check(dt)
+            else:
+                self.module.update(dt, self)
+            self._watch_camera(dt)
+            if not self._pre:
+                self.update_buttons(dt)
             self.render(self.screen)
             pygame.display.flip()
-        self.module.on_exit(self)
+        if not self._pre:
+            self.module.on_exit(self)
         self.camera.stop()
         pygame.quit()
