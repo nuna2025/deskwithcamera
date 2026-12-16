@@ -10,20 +10,49 @@ import math
 import pygame
 
 import config
+from projects.mushroom import settings as cfg
 from core.buttons import row_center
 from core.shapes import draw_lower_bg, draw_minus, draw_plus, draw_split_line
 
 NEG_COLOR = config.CAM_LABEL_COLOR        # red   = the red of the title
 POS_COLOR = config.FRAME_OUTER_COLOR      # blue  = the blue line around the frame
 NAMES = {"-": "negative", "+": "positive"}
+# The table below the buttons is dark navy (the camera sees white cards on it very clearly). Own color: LOWER_BG_NAVY in settings.py
+LOWER_COLOR = getattr(cfg, "LOWER_BG_NAVY", config.BG_COLOR)
+# thin line between the button area and the card table (a soft version of the line color: it only has to be seen, not to shout)
+DIVIDER_COLOR = tuple(round((a + b) / 2) for a, b in zip(config.LINE_COLOR, LOWER_COLOR))
+# Light that is projected onto every recognized card, so that the camera sees the card in its own colors (not tinted by the navy)
+SPOT_COLOR = getattr(cfg, "SPOT_COLOR", (215, 215, 215))
+SPOT_INSET = getattr(cfg, "SPOT_INSET", 0.03)          # the lit area is this fraction (of the short card side) smaller on every side
 COLORS = {"-": NEG_COLOR, "+": POS_COLOR}
+
+
+LABEL_OUTLINE_COLOR = config.CAM_ON_COLOR   # the light green of "ON" and the card counts
+LABEL_OUTLINE_PX = 1                        # width of the thin outline around the words Negative / Positive (0 = none; 1 is the thinnest line a screen can draw)
+LABEL_OUTLINE_STRENGTH = 0.45               # 1 = full colour, lower = fainter: the outline looks thinner (0.3 ... 1.0)
+
+
+def _outlined(font, text, color, outline, px, strength=None):
+    """The text with a thin outline of `px` pixels around every letter (strength < 1: fainter, so it looks even thinner)."""
+    base = font.render(text, True, color)
+    if px <= 0:
+        return base
+    edge = font.render(text, True, outline)
+    edge.set_alpha(round(255 * (LABEL_OUTLINE_STRENGTH if strength is None else strength)))
+    out = pygame.Surface((base.get_width() + 2 * px, base.get_height() + 2 * px), pygame.SRCALPHA)
+    for dx in range(-px, px + 1):
+        for dy in range(-px, px + 1):
+            if dx or dy:
+                out.blit(edge, (px + dx, px + dy))
+    out.blit(base, (px, px))
+    return out
 
 
 def draw_teach(surf, app, counts):
     """Step 1: light card area with the center line, Negative / Positive labels above the counters."""
     w, h = surf.get_size()
-    draw_lower_bg(surf)
-    draw_split_line(surf, w // 2)
+    draw_lower_bg(surf, LOWER_COLOR, divider=DIVIDER_COLOR)
+    draw_split_line(surf, w // 2, lower_color=config.LINE_COLOR)
     cy = row_center(h) + round(0.022 * h)                       # counters a bit below the middle of the button row
     size = round(h * 0.055)
     font = app.board.font(h * 0.07, "Black")
@@ -43,15 +72,15 @@ def draw_teach(surf, app, counts):
     d = round(0.072 * w)                                        # same distance from the center line on both sides
     ly = row_center(h) - round(0.056 * h)
     for side, x in (("-", w // 2 - d), ("+", w // 2 + d)):
-        t = lab.render(NAMES[side].capitalize(), True, COLORS[side])
+        t = _outlined(lab, NAMES[side].capitalize(), COLORS[side], LABEL_OUTLINE_COLOR, LABEL_OUTLINE_PX)
         surf.blit(t, t.get_rect(center=(x, ly)))
 
 
 def draw_learning(surf, app, seconds, n_neg, n_pos):
     """While the model learns: text + a bar that moves back and forth (the real progress is not known)."""
     w, h = surf.get_size()
-    draw_lower_bg(surf)
-    bg = config.BG_COLOR
+    draw_lower_bg(surf, LOWER_COLOR, divider=DIVIDER_COLOR)
+    bg = config.TEXT_COLOR                                      # light text on the dark table
     t = app.board.font(h * 0.07, "ExtraBold").render("Learning ...", True, bg)
     surf.blit(t, t.get_rect(center=(w // 2, round(h * 0.50))))
     bar = pygame.Rect(0, 0, round(w * 0.45), round(h * 0.035))
@@ -82,7 +111,7 @@ def draw_result(surf, app, items, board_size):
     """Step 2: items = [(box, center, side, confidence)] in board pixels. Ring around the card + label below it.
     Returns (label rectangles, ring quads, ring width) in screen pixels: the camera must not take them for part of a card."""
     w, h = surf.get_size()
-    draw_lower_bg(surf)
+    draw_lower_bg(surf, LOWER_COLOR, divider=DIVIDER_COLOR)
     bw, bh = board_size
     sx, sy = w / bw, h / bh
     ring_w = max(6, round(h * 0.011))
@@ -109,3 +138,27 @@ def draw_result(surf, app, items, board_size):
         (draw_plus if side == "+" else draw_minus)(surf, (sym_x, pill.centery), sym, (255, 255, 255))
         surf.blit(txt, txt.get_rect(midleft=(sym_x + sym // 2 + round(ph * 0.25), pill.centery)))
     return pills, rings, ring_w
+
+
+def draw_spots(surf, boxes, board_size):
+    """White light on the recognized cards. boxes = card corners in board pixels (already shifted like the rings).
+    Slightly smaller than the card: light that falls next to the card would be seen as part of it."""
+    w, h = surf.get_size()
+    bw, bh = board_size
+    sx, sy = w / bw, h / bh
+    for box in boxes:
+        quad = [(float(x) * sx, float(y) * sy) for x, y in box]
+        short = min(math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]),
+                    math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1]))
+        pygame.draw.polygon(surf, SPOT_COLOR, _expanded_quad(quad, -max(3.0, SPOT_INSET * short)))
+
+
+def draw_align(surf, dots, board_size, side_frac):
+    """Alignment measurement: a few white squares on the empty navy table (the camera finds them and compares)."""
+    w, h = surf.get_size()
+    draw_lower_bg(surf, LOWER_COLOR, divider=DIVIDER_COLOR)
+    bw, bh = board_size
+    sx, sy = w / bw, h / bh
+    half = side_frac * bw / 2
+    for x, y in dots:
+        pygame.draw.rect(surf, (255, 255, 255), (round((x - half) * sx), round((y - half) * sy), round(2 * half * sx), round(2 * half * sy)))
