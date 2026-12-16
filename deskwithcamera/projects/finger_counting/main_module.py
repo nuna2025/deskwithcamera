@@ -205,6 +205,12 @@ class FingerCounting(Module):
             specs.append(ButtonSpec("stop", "STOP", lambda app: self.stop_record(app), "right2"))
         return specs
 
+    def capture_buttons(self, app):
+        """Without the developer buttons only HOME exists: its empty picture is taken the same way."""
+        if not DEV_BUTTONS:
+            return []
+        return [ButtonSpec("method", "METHOD", lambda a: None, "right"), ButtonSpec("record", "RECORD", lambda a: None, "right2")]
+
     def _samples_caption(self):
         n = sum(self.model.counts().values())
         return f"{n} recordings" if n else ""

@@ -32,6 +32,9 @@ class HomeModule(Module):
                                 hold=opt("BUTTON_HOLD_DANGER"), danger=True))
         return specs
 
+    def capture_buttons(self, app):
+        return self.buttons(app)                      # the tiles and EXIT: photographed once on the empty table
+
     def hint(self, app):
         return "Hold your hand on a tile to start", "blink"
 

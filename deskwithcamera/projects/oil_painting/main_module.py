@@ -160,10 +160,18 @@ class OilPainting(Module):
                        caption=lambda app: styles.STROKE_LEVELS[self.stroke][0]),
         ]
         if self.phase in ("ready", "show"):
-            specs.append(ButtonSpec("new", "NEW", lambda app: self.new_photo(app), new_slot))
+            specs.append(ButtonSpec("new", "NEW", lambda app: self.new_photo(app), new_slot, alt_labels=("RESET",)))
         else:                                               # empty-table picture wrong? hold a hand here, then clear the table
-            specs.append(ButtonSpec("reset", "RESET", lambda app: self.key("b", app), new_slot, hold=3.0))
+            specs.append(ButtonSpec("reset", "RESET", lambda app: self.key("b", app), new_slot, alt_labels=("NEW",)))
         return specs
+
+    def capture_buttons(self, app):
+        """The buttons as they look when they can be pressed: photographed once on the empty table (NEW and RESET share their place)."""
+        row_mid = ROW_Y + opt("CIRCLE_D") / 2
+        new_slot = (0.5 - opt("BUTTON_W") / 2, row_mid - opt("BUTTON_H") / 2, opt("BUTTON_W"), opt("BUTTON_H"))
+        return [ButtonSpec("color", "COLOR", lambda a: None, "right"),
+                ButtonSpec("stroke", "STROKE", lambda a: None, "right2"),
+                ButtonSpec("new", "NEW", lambda a: None, new_slot, alt_labels=("RESET",))]
 
     # --- per frame ------------------------------------------------------------
     def update(self, dt, app):

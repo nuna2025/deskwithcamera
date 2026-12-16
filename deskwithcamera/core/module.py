@@ -37,3 +37,8 @@ class Module:
     def buttons(self, app):
         """List of core.buttons.ButtonSpec for this module (HOME is added automatically)."""
         return []
+
+    def capture_buttons(self, app):
+        """All buttons whose empty look has to be photographed once when the module starts (shown for a moment, all bright, at their places).
+        None = this module takes no such picture (the buttons then compare themselves with a picture taken after every screen change)."""
+        return None
