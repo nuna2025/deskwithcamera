@@ -30,6 +30,11 @@ camera_*.jpg
 # Trained models, datasets, results. The folders stay thanks to .gitkeep.
 deskwithcamera/projects/*/data/*
 !deskwithcamera/projects/*/data/.gitkeep
+# runtime data and debug pictures (buttons, camera dark moments, sessions)
+deskwithcamera/data/
+
 
 # --- deskwithcamera: helper script that is not shared ------------------------
 deskwithcamera/scripts/new_project.py
+
+structure_now.txt

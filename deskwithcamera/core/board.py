@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pygame
 
-import config
+from core import config
 from core.opts import opt
 
 FALLBACK_FONTS = "malgungothic,applegothic,notosanscjkkr,nanumgothic,arial"   # used if a font file is missing

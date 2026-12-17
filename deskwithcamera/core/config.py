@@ -63,6 +63,11 @@ CAMERA_INDEX = 0                # school webcam / phone webcam index (0, 1, 2 ..
 CAMERA_BACKEND = "auto"        # "auto" | "dshow" | "msmf"  (Windows only; try another if the phone camera is not found)
 CAMERA_STALE_SECONDS = 1.0      # no new frame for this long -> shown as OFF
 CAMERA_RESOLUTION = (1280, 720) # resolution requested from the camera (matters for calibration accuracy)
+CAMERA_LOCK_EXPOSURE = True     # lock the camera's auto exposure (and white balance) a moment after it opened: a white light on a card must not make the picture jump
+CAMERA_EXPOSURE = -9            # fixed exposure from the first picture (DirectShow: -11 dark ... -3 bright, +1 = twice as bright). None = keep what the automatic mode finds
+CAMERA_GAIN = 0                 # fixed gain (only used together with CAMERA_EXPOSURE); None = leave it
+CAMERA_WB = 5000                # fixed white balance in Kelvin (only used together with CAMERA_EXPOSURE); None = keep automatic until the lock
+CAMERA_LOCK_DELAY = 2.5         # seconds after the first picture before the lock (the auto exposure has settled by then)
 CAMERA_PREVIEW = True           # show a camera preview window on the laptop during calibration
 
 # --- Sound ---------------------------------------------------------------------

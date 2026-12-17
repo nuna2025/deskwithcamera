@@ -22,7 +22,7 @@ from datetime import datetime
 import numpy as np
 import pygame
 
-import config
+from core import config
 from core.opts import opt
 from projects.finger_counting.model import DATA_DIR
 

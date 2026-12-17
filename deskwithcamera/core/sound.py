@@ -3,7 +3,7 @@ import os
 
 import pygame
 
-import config
+from core import config
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

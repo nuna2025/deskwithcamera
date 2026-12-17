@@ -5,7 +5,7 @@ that reads config.TEXT_COLOR etc. at draw time uses the colors of the module tha
 """
 from dataclasses import dataclass
 
-import config
+from core import config
 
 
 @dataclass(frozen=True)

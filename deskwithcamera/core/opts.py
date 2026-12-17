@@ -1,9 +1,9 @@
 """Optional settings with defaults.
 
-Every value can be overridden in the root config.py (just add a line with the same name).
+Every value can be overridden in core/config.py (just add a line with the same name).
 If config.py does not have the line, the default below is used, so an older config.py keeps working.
 """
-import config
+from core import config
 
 DEFAULTS = {
     # --- header -----------------------------------------------------------------

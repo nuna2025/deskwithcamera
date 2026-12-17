@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-import config  # noqa: F401  (core.opts reads it)
+from core import config  # noqa: F401  (core.opts reads it)
 from core.opts import opt
 from projects.finger_counting import hands as H
 from projects.finger_counting.model import DATA_DIR

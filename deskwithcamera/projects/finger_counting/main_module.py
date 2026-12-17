@@ -26,7 +26,7 @@ from datetime import datetime
 import numpy as np
 import pygame
 
-import config
+from core import config
 from core.buttons import ButtonSpec
 from core.module import Module
 from core.opts import opt
