@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-import config
+from core import config
 
 try:
     import cv2
