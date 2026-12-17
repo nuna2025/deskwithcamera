@@ -20,6 +20,12 @@ class HomeModule(Module):
     def set_entries(self, entries):
         self.entries = list(entries)
 
+    camera_moved_text = "Camera moved: calibrating again"     # (not 'restart this module': Home calibrates by itself)
+    auto_recalibrate = True             # the tiles are pressed with a hand: a camera that was moved means NO tile reacts -> calibrate again by itself
+
+    def watch_camera(self, app):
+        return True                     # Home needs the camera for its tiles: the frame lines are watched here too
+
     def buttons(self, app):
         n = len(self.entries)
         tw, th, gap, y = opt("TILE_W"), opt("TILE_H"), 0.05, 0.43
@@ -34,6 +40,9 @@ class HomeModule(Module):
 
     def capture_buttons(self, app):
         return self.buttons(app)                      # the tiles and EXIT: photographed once on the empty table
+
+    def capture_ignore(self, app):
+        return [(0.2, 0.22, 0.6, 0.16)]               # the heading "Choose a module"
 
     def hint(self, app):
         return "Hold your hand on a tile to start", "blink"

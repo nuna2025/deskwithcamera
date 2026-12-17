@@ -12,7 +12,7 @@ Key: R = calibrate again
 import numpy as np
 import pygame
 
-import config
+from core import config
 from core.module import Module
 from core.shapes import draw_text
 from core import camera_check
@@ -59,6 +59,8 @@ class CalibrationModule(Module):
             if hasattr(aruco, "ArucoDetector"):
                 self._detector = aruco.ArucoDetector(self._dict, aruco.DetectorParameters())
 
+    show_buttons = False                 # the markers stay on the screen: no button may lie on them (HOME covered marker 0 and the search stopped at 3/4)
+
     # --- Lifecycle -----------------------------------------------------------
     def on_enter(self, app):
         self.state = "done" if app.calib.ok else "search"
@@ -78,6 +80,7 @@ class CalibrationModule(Module):
             self.state = "search"
             self.reason = ""
             self._samples.clear()
+            app.refresh_buttons()
 
     # --- Marker images -------------------------------------------------------
     def _marker_surface(self, marker_id, side):
@@ -160,6 +163,7 @@ class CalibrationModule(Module):
         self.state = "done"
         self._ref_wait = 1.0
         self._samples.clear()
+        app.refresh_buttons()
         print(f"[calibration] OK  rms = {rms:.2f} px  (saved to: {app.calib.path})")
 
     # --- Preview (on the laptop screen) --------------------------------------

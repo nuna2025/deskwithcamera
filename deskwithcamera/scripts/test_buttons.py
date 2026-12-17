@@ -166,7 +166,7 @@ run(p, opt("BUTTON_RELEASE") + 0.2, gray=base)
 shade = base.copy()
 r = slot_rect("right", *SIZE)
 shade[int(r.top * 0.643) - 6:int(r.bottom * 0.643) + 6, int(r.left * 0.64) - 6:int(r.right * 0.64) + 6] = 30   # dark
-import config
+from core import config
 config.BUTTON_ONLY_BRIGHTER = True
 run(p, 4.0, gray=shade)
 check(fired == [], "camera: with BUTTON_ONLY_BRIGHTER a shadow over a button fires nothing")

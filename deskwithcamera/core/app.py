@@ -10,7 +10,7 @@ os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
 
 import pygame
 
-import config
+from core import config
 from core import theme as themes
 from core.board import Board, compute_layout
 from core.buttons import ButtonPanel, ButtonSpec
@@ -26,8 +26,13 @@ except ImportError:                       # OpenCV missing: no hand detection, t
 
 PRE_WAIT_MAX = 10.0                                 # seconds at most that the first camera picture may take at program start
 PRE_CHECK_MAX = 4.0                                 # seconds at most that the check before a module starts may take
-CAMERA_LOST_TEXT = "The camera does not see the projector screen: please check the camera"
-CAMERA_MOVED_TEXT = "The camera was moved too far: please start this module again (it calibrates by itself)"
+AFTER_CAL_PATIENCE = 60.0   # seconds the picture of the empty buttons may take after an automatic calibration (normally BUTTON_CAPTURE_MAX)
+PRE_CHECK_FAR = 0.08         # before a module starts: a frame side this far off (fraction of the screen) = the camera was moved, even if only one side is off
+CALIBRATE_AT_START = True    # the program always calibrates once when it starts at Home (False: only if the camera check says it was moved)
+AUTO_COOLDOWN = 10.0        # seconds between two automatic calibrations at Home (a person needs time to fix the camera; no loop)
+BUSY_WATCH_MAX = 6.0      # the camera check pauses while a hand is on a button, but at most this long
+CAMERA_LOST_TEXT = "Camera cannot see the screen: check it"
+CAMERA_MOVED_TEXT = "Camera moved too far: restart this module"
 CHECKING_TEXT = "Checking the camera ..."
 CAM_OFF_TEXT = "Cam OFF: the camera is not working, so nothing can be recognized yet"
 
@@ -76,10 +81,15 @@ class App:
         self.calib = Calibration.load()      # shared by all modules: app.calib
         self.screen = None
         self.watch = CameraWatch()           # notices when the camera was moved since the calibration
+        self._watch_base = None              # the frame lines as seen with the module's own screen (first look after the start): the notice follows changes from there
         self.camera_moved = False            # the camera moved so far that the modules cannot work: a notice at the top asks for a new calibration
         self._return_index = None            # module to go back to after an automatic re-calibration (only done right when a module starts)
         self._return_t = 0.0
         self._no_auto = False                # no second automatic re-calibration for this module (never loop)
+        self._force_cal = False              # set at program start: the check before Home is replaced by a calibration
+        self._last_auto_cal = -1e9           # time of the last automatic calibration
+        self._after_cal = False              # the module starts again right after an automatic calibration: its button picture gets more time
+        self._busy_t = 0.0                   # seconds a button has been 'busy' (hand on it / waiting for it to leave) without a break
         self._pre = False                    # the camera is checked before a module starts (the module is not running yet)
         self._pre_t = 0.0                    # seconds of looking (only counted while the camera delivers pictures)
         self._pre_wait = 0.0                 # seconds waiting for the first camera picture
@@ -101,9 +111,11 @@ class App:
         """Start the current module. Before that (every module, also at program start) the camera is checked once - see _pre_check."""
         cal = self._calibration_index()
         waits = self.camera.is_on or not self._booted        # (right at program start the camera is only just opening: wait for it)
+        forced = (not self._booted and CALIBRATE_AT_START and self.home_index is not None and self.index == self.home_index)
         self._booted = True
         if (cal is not None and self.index != cal and config.CAMERA_ENABLED and waits
-                and self.calib.ok and self.watch.enabled):
+                and self.calib.ok and (self.watch.enabled or forced)):
+            self._force_cal = forced                         # (program start at Home: always calibrate first, whatever the check would say)
             self._pre, self._pre_t, self._pre_wait = True, 0.0, 0.0
             self.panel.navy_reset_sampling()
             self.watch.reset()
@@ -114,8 +126,11 @@ class App:
     def _start_module(self):
         """The module starts now (buttons, on_enter). From here on nothing is calibrated by itself any more."""
         self._pre = False
+        self._watch_base = None
         self.panel.navy_finish()                              # (the table was empty and navy while the camera was checked: measure the navy)
         self.watch.reset()
+        self.panel.capture_patience = AFTER_CAL_PATIENCE if self._after_cal else 0.0        # (after a calibration the person is still near the camera: wait longer, never the 'old way')
+        self._after_cal = False
         if self.module.show_buttons and self.module.capture_buttons(self) is not None:
             self.panel.request_capture()                      # every module that lists its buttons: one quick picture of them on the empty table
         self.module.on_enter(self)
@@ -132,6 +147,11 @@ class App:
                 print("[camera] no camera picture yet: the module starts without the check")
                 self._start_module()
             return
+        if self._force_cal:
+            self._force_cal = False
+            print("[calibration] program start: calibrating again before Home (CALIBRATE_AT_START)")
+            self._calibrate_first("Calibrating at the start - keep the table clear")
+            return
         self._pre_t += dt
         lay = compute_layout(*self.screen.get_size())
         res = self.watch.update(dt, frame, self.calib.H, lay.inner.size, self.calib.frame_ref)
@@ -142,7 +162,11 @@ class App:
             self._report_check("ok")
             self._start_module()
         elif self.watch.lost or self._pre_t > PRE_CHECK_MAX:
-            if sides >= 3:                                    # (three sides of the frame found, none clearly off: nothing to do)
+            worst = max([max(abs(e), abs(t)) for e, t in (self.watch.last or {}).values()] or [0.0])
+            if sides >= 3 and worst > PRE_CHECK_FAR:          # (one side is FAR off (e.g. 24 %): the camera was moved, only the other sides happen to look fine)
+                self._report_check("a side of the frame is far from where it should be")
+                self._calibrate_first("The camera was moved: calibrating again - keep the table clear")
+            elif sides >= 3:                                  # (three sides of the frame found, none clearly off: nothing to do)
                 self._report_check("no clear result")
                 self._start_module()
             else:                                             # the frame is not (fully) where the old calibration looks: a new calibration
@@ -162,6 +186,7 @@ class App:
             self._start_module()
             return
         cal = self._calibration_index()
+        self._last_auto_cal = time.monotonic()
         self._return_index, self._return_t = self.index, 0.0
         self.calib.clear()                                    # (in memory only: the file is replaced when it succeeds)
         self.switch(cal)                                      # (the module was never started: switch() does not "exit" it)
@@ -198,8 +223,11 @@ class App:
         if mod.title != "Calibration" and self.calib.ok and config.CAMERA_ENABLED and self.camera.is_on:
             if getattr(self.watch, "lost", False):                                          # the camera cannot see the screen: not even a calibration is possible
                 hint, mode = CAMERA_LOST_TEXT, "blink"
-            elif self.camera_moved:
-                hint, mode = CAMERA_MOVED_TEXT, "blink"
+            elif self.camera_moved and mod.watch_camera(self):
+                if getattr(mod, "auto_recalibrate", False) and len(self.watch.last or {}) < 4:
+                    hint, mode = CAMERA_LOST_TEXT, "blink"                                  # (Home: the whole screen is no longer in the picture: it cannot calibrate by itself)
+                else:
+                    hint, mode = (getattr(mod, "camera_moved_text", None) or CAMERA_MOVED_TEXT), "blink"
         content = self.board.draw(surface, mod.area or self.project_title, mod.screen_title(self), hint, mode)
         mod.draw(content, self)
         if mod.show_buttons:
@@ -260,6 +288,7 @@ class App:
             self.module.on_exit(self)
         self._pre = False
         self._no_auto = False
+        self.camera_moved = False                    # (the check before the next module decides again - it calibrates by itself if needed)
         self.index = new_index
         if new_index == self._calibration_index():
             self.camera_moved = False                # the person is calibrating: the notice has done its job
@@ -280,17 +309,43 @@ class App:
                 self._return_t += dt
                 if self._return_t > 2.5:
                     back, self._return_index, self._return_t = self._return_index, None, 0.0
+                    self._after_cal = True
                     self.switch(back)
                     self._no_auto = True                                 # (if it still looks off, only the notice - no loop)
             return
-        if not self.calib.ok or not self.camera.is_on or self.panel.busy():
+        if not self.calib.ok or not self.camera.is_on:
+            return
+        if self.panel.busy():                                            # a hand is on a button: its arm may cover a frame line - not now ...
+            self._busy_t += dt
+            if self._busy_t < BUSY_WATCH_MAX:
+                return
+        else:                                                            # ... but a button that 'waits for the hand to go' for many seconds is
+            self._busy_t = 0.0                                           # stuck because the camera moved: exactly then the check must run
+        if not self.module.watch_camera(self):                           # a big bright picture lies up to the frame: the look at the frame lines would be fooled
+            if self.camera_moved:
+                print("[calibration] camera notice cleared: the module projects a big picture (no frame check now)")
+            self.camera_moved = False
+            self.watch.reset()
             return
         frame = self.camera.latest()
         lay = compute_layout(*self.screen.get_size())
-        res = self.watch.update(dt, frame, self.calib.H, lay.inner.size, self.calib.frame_ref)
+        res = self.watch.update(dt, frame, self.calib.H, lay.inner.size, self._watch_base or self.calib.frame_ref)
+        if self._watch_base is None and not self.camera_moved and self.watch.last:
+            fr = self.calib.frame_ref or {}                              # the first look at the module's own screen (the check before the start passed):
+            self._watch_base = {k: (e + fr.get(k, (0.0, 0.0))[0], t + fr.get(k, (0.0, 0.0))[1]) for k, (e, t) in self.watch.last.items()}
+            worst = max([max(abs(e), abs(t)) for e, t in self.watch.last.values()] or [0.0]) * 100
+            print(f"[calibration] frame lines with this screen noted as the starting point (largest deviation from the calibration picture {worst:.1f} %)")
+            res = None
         if self.camera_moved and self.watch.verdict == "ok":
             self.camera_moved = False                                    # the camera is back where it was
             self.watch.reset()
+        full = len(self.watch.last or {}) >= 4                           # all four sides of the frame in sight = the camera still sees the WHOLE screen
+        want = res == "moved" or (self.camera_moved and self.watch.verdict == "moved")
+        if want and full and getattr(self.module, "auto_recalibrate", False) and (not self._no_auto or time.monotonic() - self._last_auto_cal > AUTO_COOLDOWN):
+            self._no_auto = False                                        # (Home: moved, but the whole screen is still in the picture: calibrate by itself - not within AUTO_COOLDOWN of the last time)
+            print("[calibration] the camera was moved while the tiles were showing: calibrating again")
+            self._calibrate_first("The camera was moved: calibrating again - keep the table clear")
+            return
         if res == "moved":
             self.camera_moved = True
             print("[calibration] the camera moved a lot since the calibration: notice shown")

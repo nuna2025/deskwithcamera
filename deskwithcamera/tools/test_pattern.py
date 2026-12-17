@@ -1,7 +1,7 @@
 """Test pattern: grid, diagonals, circle, corner markers (to check projector/camera alignment)."""
 import pygame
 
-import config
+from core import config
 from core.module import Module
 from core.shapes import draw_text
 

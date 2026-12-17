@@ -38,6 +38,18 @@ class Module:
         """List of core.buttons.ButtonSpec for this module (HOME is added automatically)."""
         return []
 
+    camera_moved_text = None   # None: the app's standard notice ('Camera moved too far: restart this module')
+    auto_recalibrate = False   # True: when the camera was moved, the app calibrates again by itself (Home: no tile can be pressed otherwise)
+
+    def watch_camera(self, app):
+        """False while this module projects something big and bright up to the frame (the camera check would take it for a moved frame)."""
+        return True
+
+    def capture_ignore(self, app):
+        """Parts of the screen (x, y, w, h as fractions of the content area) where this module draws something bright of its own (a heading):
+        the check 'is the table clear?' does not look there."""
+        return []
+
     def capture_buttons(self, app):
         """All buttons whose empty look has to be photographed once when the module starts (shown for a moment, all bright, at their places).
         None = this module takes no such picture (the buttons then compare themselves with a picture taken after every screen change)."""

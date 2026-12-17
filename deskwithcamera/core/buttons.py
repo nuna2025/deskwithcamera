@@ -30,8 +30,10 @@ from typing import Callable, Optional
 import numpy as np
 import pygame
 
-import config
+from core import config
 from core.opts import opt
+
+CAPTURE_RELAX_AFTER = 1e9      # (off: the empty-button picture needs a really clear table - like before. Seconds after which only the buttons would have to be clear)
 
 
 @dataclass
@@ -54,7 +56,8 @@ class ButtonSpec:
 
 
 # --- geometry ---------------------------------------------------------------------------
-NAVY_SPOTS = ((0.15, 0.26), (0.30, 0.26), (0.42, 0.26), (0.70, 0.26), (0.85, 0.26))   # where the empty table's navy is measured (top: hands come from below)
+NAVY_SPOTS = ((0.20, 0.02), (0.30, 0.02), (0.40, 0.02), (0.60, 0.02), (0.70, 0.02), (0.80, 0.02))   # where the navy is measured: the thin strip above the button row
+                                                                                                      # (no module draws there: a big painting / light below must not change the value)
 ROW_Y = 0.035                           # top of the button row (fraction of the content height)
 
 
@@ -144,6 +147,7 @@ class ButtonPanel:
         self.last_bgr = None        # colour picture of the same view (set by the app; ONLY used for the statistics)
         self.capture_wanted = False # a module asked for the picture of the empty buttons (taken at its next button set-up)
         self._real_specs = None     # while the picture is taken: the buttons that work afterwards
+        self.capture_patience = 0.0 # seconds the picture of the empty buttons may take at most (0 = the normal BUTTON_CAPTURE_MAX); the app sets more after a calibration
         self._cap = None            # state of the picture-taking
         self._cap_msg = ""
         self._refs = {}             # button place (x, y, w, h in px) -> picture of the empty button zone
@@ -152,6 +156,14 @@ class ButtonPanel:
         self._mode = ""
 
     # --- setup ---------------------------------------------------------------------------
+    def exposure_unstable(self, seconds=3.0):
+        """True shortly after the camera picture jumped in brightness (0.45x .. 2.2x of the start): looks at cards are unreliable then."""
+        return time.time() - getattr(self, "exposure_jump_t", -1e9) < seconds
+
+    def global_change_recent(self, seconds=3.0):
+        """True shortly after almost all buttons changed at once (the projector shows something else, the light or the exposure jumped)."""
+        return time.time() - getattr(self, "global_change_t", -1e9) < seconds
+
     def request_capture(self):
         """A module asks for the picture of its empty buttons: it is taken at the next set_buttons (all buttons shown for a moment, the table clear)."""
         self.capture_wanted = bool(opt("BUTTON_CAPTURE_MODE"))
@@ -211,18 +223,29 @@ class ButtonPanel:
         region = np.zeros(small.shape, bool)
         region[hud:26, 2:46] = True
         region[:, 23:26] = False                                                    # (the centre line)
+        sx, sy = 48.0 / size[0], 27.0 / size[1]
+        for s in self.specs:                                                        # (the buttons themselves and drawn texts are no 'objects':
+            r = self.rects.get(s.name)                                              #  buttons in the middle of the table - Home tiles - would count)
+            if r is not None:
+                region[max(int(r.top * sy) - 1, 0):int(r.bottom * sy) + 2, max(int(r.left * sx) - 1, 0):int(r.right * sx) + 2] = False
+        mod0 = getattr(app, "module", None)
+        for fx, fy, fw, fh in (mod0.capture_ignore(app) if mod0 is not None and hasattr(mod0, "capture_ignore") else []):
+            region[max(int(fy * 27) - 1, 0):int((fy + fh) * 27) + 2, max(int(fx * 48) - 1, 0):int((fx + fw) * 48) + 2] = False
         m = float(np.median(small[region]))
         if m < 6.0:
             return False, "the camera picture is too dark"
         far = (np.abs(small - m) > max(30.0, 0.45 * m)) & region
-        if int(far.sum()) >= 4:
-            return False, f"{int(far.sum())} places of the table differ from the rest (a hand or an object?)"
+        relax = bool(cap.get("relax"))                                             # (after a few seconds only the BUTTONS themselves must be clear)
+        if int(far.sum()) >= 4 and not relax:
+            ys, xs = np.nonzero(far)
+            where = ", ".join(f"({100 * (x + 0.5) / 48:.0f}%,{100 * (y + 0.5) / 27:.0f}%: {small[y, x] - m:+.0f})" for y, x in list(zip(ys, xs))[:6])
+            return False, (f"{int(far.sum())} places of the table differ from the rest (a hand or an object?) - at x%,y%: gray vs table {m:.0f}: {where}")
         prev = cap.get("prev")
         cap["prev"] = small
         if prev is not None and float(np.abs(small - prev)[region].mean()) > 2.0:
             return False, "something moves"
         mod = getattr(app, "module", None)
-        if mod is not None and (getattr(mod, "_hand", False) or getattr(mod, "cards", None) or getattr(mod, "hands", None)):
+        if not relax and mod is not None and (getattr(mod, "_hand", False) or getattr(mod, "cards", None) or getattr(mod, "hands", None)):
             return False, "the module sees a hand or cards"
         meds = {}
         for s in self.specs:
@@ -233,15 +256,18 @@ class ButtonPanel:
             face = self._face_mask(s, r, z.shape, app, size)
             if int(face.sum()) < 20:
                 continue
-            inner = cv2.erode(face.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)     # (not the glow of the letters / the rim)
+            ek = 9 if is_round(r) else 5                                          # (a round button: its bright ring lies right at the face - the camera is a little off)
+            inner = cv2.erode(face.astype(np.uint8), np.ones((ek, ek), np.uint8)).astype(bool)     # (not the glow of the letters / the rim)
             if int(inner.sum()) < 20:
                 inner = face
             p20, p50, p80 = np.percentile(z[inner], (20, 50, 80))
             p90 = float(np.percentile(z[inner], 90))
             spread_max = max(25.0, 0.3 * m)
-            if p80 - p20 > spread_max or p90 > m * 1.5 + 15:
-                return False, (f"something on the {s.label} button (face gray 20/50/80 % = {p20:.0f}/{p50:.0f}/{p80:.0f}, "
-                               f"allowed spread {spread_max:.0f}, table {m:.0f})")
+            p90_max = m * 2.5 + 20                                                  # (the rim of a round button glows into its zone: not an object)
+            if p80 - p20 > spread_max or p90 > p90_max:
+                self._save_capture_fail(s, r, gray, size, z, face)
+                return False, (f"something on the {s.label} button (face gray 20/50/80/90 % = {p20:.0f}/{p50:.0f}/{p80:.0f}/{p90:.0f}, "
+                               f"allowed spread {spread_max:.0f} and top {p90_max:.0f}, table {m:.0f})")
             meds[s.label] = float(np.median(z[face]))
         if len(meds) >= 2:                                      # a hand lying still on ONE button is only a little brighter: the buttons must look alike
             lo, hi = min(meds, key=meds.get), max(meds, key=meds.get)
@@ -250,13 +276,42 @@ class ButtonPanel:
                                "something on it?")
         return True, ""
 
+    def _save_capture_fail(self, spec, rect, gray, size, z, face):
+        """Once per button and capture: a picture of WHAT the camera sees on a button that 'has something on it' (whole picture with the button
+        framed | its zone enlarged | the part used for the check)."""
+        done = getattr(self, "_fail_saved", set())
+        key = (spec.name, id(self._cap))
+        if key in done:
+            return
+        try:
+            import cv2
+            self._fail_saved = done | {key}
+            g = np.clip(np.asarray(gray, np.float32), 0, 255).astype(np.uint8)
+            gh, gw = g.shape[:2]
+            whole = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+            sx, sy = gw / size[0], gh / size[1]
+            cv2.rectangle(whole, (int(rect.left * sx), int(rect.top * sy)), (int(rect.right * sx), int(rect.bottom * sy)), (0, 255, 255), 1)
+            whole = cv2.resize(whole, (640, int(640 * gh / gw)), interpolation=cv2.INTER_AREA)
+            zz = cv2.cvtColor(np.clip(z, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            ff = cv2.cvtColor((face.astype(np.uint8) * 255), cv2.COLOR_GRAY2BGR)
+            h0 = whole.shape[0]
+            zz = cv2.resize(zz, (int(zz.shape[1] * h0 / zz.shape[0]), h0), interpolation=cv2.INTER_NEAREST)
+            ff = cv2.resize(ff, (zz.shape[1], h0), interpolation=cv2.INTER_NEAREST)
+            os.makedirs(os.path.join("data", "debug"), exist_ok=True)
+            path = os.path.join("data", "debug", f"capture_fail_{spec.name}.png")
+            cv2.imwrite(path, np.hstack([whole, zz, ff]))
+            print(f"[buttons] saved {path} (whole picture with the button framed | the button zone | the face used)")
+        except Exception as e:
+            print(f"[buttons] capture picture not saved: {e}")
+
     def _capture_step(self, dt, app, size, gray):
         cap = self._cap
         if cap is None:
             cap = self._cap = {"t": 0.0, "all": 0.0, "frames": [], "prev": None, "tries": 0, "last_log": -9.0}
+            self._refs = {}                                       # a new picture is being taken: the old ones are not valid any more (camera / calibration may have changed)
         cap["all"] += dt
         self._cap_msg = opt("BUTTON_CAPTURE_TEXT")
-        if cap["all"] > opt("BUTTON_CAPTURE_MAX") or (gray is None and cap["all"] > 3.0):
+        if cap["all"] > max(opt("BUTTON_CAPTURE_MAX"), self.capture_patience) or (gray is None and cap["all"] > 3.0):
             print(f"[buttons] the picture of the empty buttons could not be taken in {cap['all']:.0f} s "
                   f"({'no camera picture' if gray is None else cap.get('why', '?')}): the old way is used")
             self._stats({"capture": "failed", "seconds": round(cap["all"], 1), "why": cap.get("why", "no camera picture")})
@@ -267,6 +322,10 @@ class ButtonPanel:
         cap["t"] += dt
         if cap["t"] < opt("BUTTON_CAPTURE_SETTLE"):
             return
+        if cap["all"] > CAPTURE_RELAX_AFTER and not cap.get("relax"):
+            cap["relax"] = True
+            print(f"[buttons] still not clear after {CAPTURE_RELAX_AFTER:.0f} s ({cap.get('why', '?')}): from now on only the buttons themselves "
+                  "have to be clear (the old way - every button reacting at once - is worse than measuring them next to something on the table)")
         ok, why = self._table_clear(gray, size, app, cap)
         if not ok:
             cap["frames"], cap["why"] = [], why
@@ -283,6 +342,8 @@ class ButtonPanel:
 
     def _capture_done(self, med, size=None, app=None, cap=None):
         real = self._real_specs or []
+        if med is None:
+            self._refs = {}                                       # failed: the OLD pictures (taken before a camera move / calibration) must not stay in use
         if med is not None:
             self._refs = {}
             table = self._spot_values(med)
@@ -334,9 +395,17 @@ class ButtonPanel:
         (the letters themselves do not count: they are cut out with the button's own label, so AGAIN can use LEARN's picture). The picture is
         never replaced; exposure changes are followed with the navy of the table at the top."""
         vals = self._spot_values(gray)
-        g = float(np.clip(np.median(vals) / max(self._ref_table, 1.0), 0.6, 1.6))
+        g_raw = float(np.median(vals) / max(self._ref_table, 1.0))
+        g = float(np.clip(g_raw, 0.6, 1.6))
         self._global_t = 0.0
         self._mode = "ref"
+        if not 0.45 <= g_raw <= 2.2:                                   # the camera's exposure jumped (a big bright picture on the table): no reliable look
+            now = time.time()
+            self.exposure_jump_t = now
+            if now - getattr(self, "_exp_log", 0.0) > 5.0:
+                self._exp_log = now
+                print(f"[buttons] the camera picture became {g_raw:.2f} x as bright as at the start (exposure jumped): buttons paused until it is back")
+            return
         for s in self.specs:
             r = self.rects[s.name]
             ref = self._refs.get(self._key(r))
@@ -381,6 +450,14 @@ class ButtonPanel:
                 self._last_move = {**getattr(self, "_last_move", {}), s.name: time.time()}
             if frac > self._thr(s.name) and not moving:
                 pres[s.name] = True
+        if len(self.specs) >= 3 and sum(1 for s in self.specs if self._frac.get(s.name, 0.0) > 0.8) >= max(3, int(0.75 * len(self.specs))):
+            now = time.time()                                          # (one hand cannot cover almost ALL buttons: light / exposure changed)
+            self.global_change_t = now                                 # (modules: the whole projection / the light changed - no photo, no hand)
+            if now - getattr(self, "_all_log", 0.0) > 5.0:
+                self._all_log = now
+                print("[buttons] almost all buttons changed at once (light or exposure, not a hand): no press now")
+            for k in list(pres):
+                pres[k] = False
 
     # --- camera zones -----------------------------------------------------------------------
     @staticmethod
@@ -907,7 +984,7 @@ class ButtonPanel:
     def _spot_values(gray):
         """Gray value of the empty table at the top, at five places (median of a small patch each)."""
         gh, gw = gray.shape
-        px, py = max(3, int(0.02 * gw)), max(3, int(0.02 * gh))
+        px, py = max(3, int(0.02 * gw)), 3                     # (a flat strip: only a few rows high)
         vals = []
         for fx, fy in NAVY_SPOTS:
             cx, cy = int(fx * gw), int(fy * gh)
