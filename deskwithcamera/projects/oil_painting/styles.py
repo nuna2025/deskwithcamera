@@ -166,6 +166,53 @@ STROKE_LEVELS = (("Light", 0.2), ("Medium", 0.5), ("Strong", 0.9))
 COLOR_GRADES = ("Pure", "Natural", "Vivid", "Warm", "Cool", "Muted")      # Pure = default
 
 
+def _guided(I, p, r, eps):
+    k = (2 * r + 1, 2 * r + 1)
+    mI, mp = cv2.boxFilter(I, -1, k), cv2.boxFilter(p, -1, k)
+    a = (cv2.boxFilter(I * p, -1, k) - mI * mp) / (cv2.boxFilter(I * I, -1, k) - mI * mI + eps)
+    b = mp - a * mI
+    return cv2.boxFilter(a, -1, k) * I + cv2.boxFilter(b, -1, k)
+
+
+def defog(img, omega=0.85, t_min=0.22, patch_frac=0.04):
+    """Take the HAZE off the photo. The camera sees the photo through a veil (the projector's light is mirrored by the glossy print and
+    the lens): dark browns look pale gray and everything is low in contrast. The veil is not the same everywhere, so a single black level
+    (autolevels) cannot remove it. Dark-channel dehazing: in a clear picture some channel is dark almost everywhere; what is brighter than
+    that is veil. It is estimated locally (and smoothed along the edges), then taken out. Tested on a real lit-photo picture: the brown
+    shoots, the green stem and the print's '4' come back."""
+    f = img.astype(np.float32) / 255.0
+    h, w = f.shape[:2]
+    ps = max(5, int(patch_frac * max(h, w)) | 1)
+    kern = np.ones((ps, ps), np.uint8)
+    dark = cv2.erode(f.min(axis=2), kern)
+    n = max(int(0.001 * dark.size), 10)
+    idx = np.argpartition(dark.ravel(), -n)[-n:]
+    A = np.maximum(np.median(f.reshape(-1, 3)[idx], axis=0), 0.5)          # the veil's color (the brightest hazy places)
+    t = 1.0 - omega * cv2.erode((f / A).min(axis=2), kern)                 # how much of the picture's own light comes through
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    t = np.clip(_guided(gray, t.astype(np.float32), max(8, ps), 1e-3), t_min, 1.0)
+    return np.clip(((f - A) / t[..., None] + A) * 255, 0, 255).astype(np.uint8)
+
+
+def denoise(img, h=7):
+    """The camera sees the photo dark and grainy (short exposure): the noise would be stretched together with the colors. Smooth it first
+    (edges stay: the brush strokes follow them)."""
+    return cv2.fastNlMeansDenoisingColored(img, None, h, h, 5, 15)
+
+
+def calm_dark_blue(img, strength=0.75):
+    """No 'navy ink' on dark gray parts: the camera sees them with a blue cast (the dark blue table's light, the projector's veil).
+    Dark pixels that are only weakly colored and bluish lose most of their color; real blue things (stronger color) stay."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    h, s, v = hsv[..., 0], hsv[..., 1] / 255.0, hsv[..., 2] / 255.0
+    bluish = np.clip(1.0 - np.abs(h - 128.0) / 38.0, 0, 1)             # OpenCV hue 0..180: blue to violet is about 100..160
+    weak = np.clip((0.55 - s) / 0.25, 0, 1)                            # weakly colored
+    dark = np.clip((0.75 - v) / 0.25, 0, 1)                            # not the bright parts
+    w = bluish * weak * dark * strength
+    hsv[..., 1] = hsv[..., 1] * (1 - w)
+    return cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
 def autolevels(img, lo=0.5, hi=98.0, amount=0.7, max_gain=2.6):
     """Take the projector's veil and yellow cast off a photo the camera saw lying on the projected table.
 
@@ -189,6 +236,21 @@ def vibrance(img, k, contrast=1.0, gamma=1.0):
     hsv[..., 1] = np.clip(hsv[..., 1] * (1 + (k - 1) * w), 0, 255)
     hsv[..., 2] = 255 * (hsv[..., 2] / 255) ** gamma   # gamma > 1 = darker
     f = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
+    return np.clip((f - 128) * contrast + 128, 0, 255).astype(np.uint8)
+
+
+def pop(img, sat=0.70, gain=1.10, bright=0.76, contrast=1.10):
+    """'Vivid': bold, almost primary colors, like a classic colorful oil painting. Pale (washed-out) colors are pushed hard, because the
+    saturation is raised by a root curve (S^sat, sat < 1 lifts weak colors most) - real grays/whites stay gray (a floor protects near-neutral pixels).
+    Then brighter (bright < 1 lifts the values) and more contrast."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    s = hsv[..., 1] / 255.0
+    w = np.clip((s - 0.04) / 0.10, 0, 1)                 # near-neutral pixels (s < 0.04) are left alone
+    w = w * w * (3 - 2 * w)
+    s2 = np.clip((s ** sat) * gain, 0, 1)
+    hsv[..., 1] = 255 * (s * (1 - w) + s2 * w)
+    hsv[..., 2] = 255 * np.clip((hsv[..., 2] / 255.0) ** bright, 0, 1)
+    f = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
     return np.clip((f - 128) * contrast + 128, 0, 255).astype(np.uint8)
 
 
@@ -221,15 +283,43 @@ def grade(img, name):
     return np.clip(f, 0, 255).astype(np.uint8)
 
 
+def smooth_color(img, sigma_frac=0.018, amount=0.85):
+    """Smooth the COLOR (not the brightness) of the photo. Color noise in gray places (cyan / pink patches) is what the strong color
+    boost blows up into blobs; with the chroma averaged over a small area the gray places stay gray and the real colors stay."""
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sg = max(1.5, sigma_frac * max(img.shape[:2]))
+    ab = cv2.GaussianBlur(lab[..., 1:], (0, 0), sg)
+    lab[..., 1:] = lab[..., 1:] * (1 - amount) + ab * amount
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def despeckle(img):
+    """Fill the tiny black dots / specks the dehaze and the strokes leave (closing of the brightness: only dark dots smaller than the kernel)."""
+    k = max(5, int(round(0.012 * max(img.shape[:2]))) | 1)
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed = cv2.morphologyEx(img, cv2.MORPH_CLOSE, kern)
+    gap = closed.max(axis=2).astype(np.int16) - img.max(axis=2).astype(np.int16)
+    m = cv2.GaussianBlur((gap > 45).astype(np.float32), (0, 0), 1.0)[..., None]
+    return np.clip(img * (1 - m) + closed * m, 0, 255).astype(np.uint8)
+
+
 def paint(img, stroke=1, color=0, max_side=480, upscale=False):
     """Oil painting. stroke = index in STROKE_LEVELS, color = index in COLOR_GRADES.
     The picture is scaled so that its long side is max_side (smaller pictures only if upscale=True:
     brush strokes hide the missing detail, the result is just larger and smoother)."""
     h, w = img.shape[:2]
+    img = denoise(defog(denoise(img, 6)), 7)   # grain out first (else the dehaze blows single noisy pixels up to black/white specks), haze off, grain again
     if max(h, w) > max_side or (upscale and max(h, w) < max_side):
         k = max_side / max(h, w)
         img = cv2.resize(img, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    # (smooth_color(img) is not used: not tested on real photos yet)
     name = COLOR_GRADES[color]
+    return despeckle(_grade_paint(img, stroke, name))
+
+
+def _grade_paint(img, stroke, name):
     if name == "Pure":                                    # veil off first, paint, then strong but clean colors
-        return vibrance(oil_rough(autolevels(img), STROKE_LEVELS[stroke][1]), PURE_VIBRANCE, PURE_CONTRAST, PURE_GAMMA)
-    return grade(oil_rough(img, STROKE_LEVELS[stroke][1]), name)
+        return vibrance(oil_rough(calm_dark_blue(autolevels(img), 0.9), STROKE_LEVELS[stroke][1]), PURE_VIBRANCE, PURE_CONTRAST, PURE_GAMMA)
+    if name == "Vivid":                                   # veil off (strongly), paint, then bold colors
+        return pop(oil_rough(calm_dark_blue(autolevels(img, lo=1.0, hi=97.0, amount=0.9, max_gain=3.0), 0.9), STROKE_LEVELS[stroke][1]))
+    return grade(oil_rough(calm_dark_blue(img, 0.6), STROKE_LEVELS[stroke][1]), name)
