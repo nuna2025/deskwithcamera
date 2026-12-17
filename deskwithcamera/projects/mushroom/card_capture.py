@@ -22,12 +22,12 @@ import time
 import numpy as np
 import pygame
 
-import config
+from core import config
 from core.buttons import ROW_Y, ButtonSpec, row_center
 from core.module import Module
 from core.opts import opt
 from projects.mushroom import settings as cfg
-from projects.mushroom.cards import Card, StabilityTracker, _keep_lit, clean_reference, detect_cards, has_art, order_box, rectify
+from projects.mushroom.cards import Card, StabilityTracker, _keep_lit, clean_reference, art_std, detect_cards, has_art, order_box, rectify
 from projects.mushroom import screens
 from projects.mushroom.cards import crop_inner, crop_raw, letterbox
 from projects.mushroom.dataset import load_cards, save_session
@@ -39,7 +39,7 @@ try:
 except ImportError:
     cv2 = None
 
-PREVIEW_WINDOW = "Card capture   (B = empty table, S = save, L = learn, A = again, D = mask)"
+PREVIEW_WINDOW = "Card capture   (B = empty table, S = save, L = learn, A = again, D = mask, G = detection dump)"
 COLORS = {"+": (60, 120, 255), "-": (255, 170, 60)}          # BGR: + orange-red, - blue
 BAD = (0, 0, 255)
 
@@ -55,12 +55,18 @@ SPOT_SETTLE = getattr(cfg, "SPOT_SETTLE", 0.7)           # seconds the light mus
 SPOT_MISS_FRAMES = getattr(cfg, "SPOT_MISS_FRAMES", 15)  # the card must be missing this many frames in a row before its light goes out
 CARD_Z_FRAC = getattr(cfg, "CARD_Z_FRAC", 0.06)           # card thickness as a fraction of its short side (the light must hit the card's TOP)
 CAM_FOCAL_FRAC = getattr(cfg, "CAM_FOCAL_FRAC", 0.8)       # camera focal length as a fraction of the picture width (typical webcam), for the camera position
-AUTO_ALIGN = getattr(cfg, "AUTO_ALIGN", True)            # when the module starts: measure where our light really lands and correct it
+AUTO_ALIGN = getattr(cfg, "AUTO_ALIGN", False)           # True: when the module starts, show 8 white test squares and measure where our light lands. Off (like Oil painting): the light is corrected by itself on every card; key M still measures once
 ALIGN_SETTLE = 1.4           # seconds the test squares are shown before the camera looks (projector + camera delay)
 ALIGN_FRAMES = 8             # camera frames that are averaged
 ALIGN_DOT = 0.045            # side of a test square (x board width)
 ALIGN_MAX_ERR = 10.0         # board pixels: the squares must fit an affine map this well, otherwise the measurement is not trusted
 SPOT_INSET_FRAC = getattr(cfg, "SPOT_INSET", 0.03)       # (same as screens.SPOT_INSET: how much smaller than the card the light is)
+SPOT_LEVEL_MIN = 120          # a light that washes out the card's picture (glare) is dimmed step by step, but not below this gray
+SPOT_LEVEL_STEP = 25
+SPOT_ART_STD = 5.0          # picture check under the light: the middle of the card must vary at least this much (std of gray); was 10 = too much for pale pictures
+SPOT_CLIP = 245              # gray from which a pixel counts as clipped (pure white in the camera)
+SPOT_CLIP_FRAC = 0.08        # more than this share of the face clipped = the light is too strong for this card (pale picture): dim it
+SPOT_WASHED = 222            # the card's face in its light is brighter than this (mean gray) = washed out
 SPOT_GRACE = 1.0             # seconds after the light went on before the card under it is checked (the picture changes while it lights up)
 SPOT_MOVED = 0.45            # the card under its light looks this different (pattern only, brightness is ignored) from when it was lit = pushed / replaced
 SPOT_MARGIN = 0.25           # the detector ignores the light's surroundings: card box grown by this fraction of its short side
@@ -154,6 +160,8 @@ class CardCapture(Module):
                 self.key("w", app)
             elif event.key == pygame.K_m:
                 self.key("m", app)
+            elif event.key == pygame.K_g:
+                self.key("g", app)
             else:
                 ch = {pygame.K_4: "4", pygame.K_6: "6", pygame.K_8: "8", pygame.K_2: "2", pygame.K_5: "5", pygame.K_KP4: "4",
                       pygame.K_KP6: "6", pygame.K_KP8: "8", pygame.K_KP2: "2", pygame.K_KP5: "5"}.get(event.key)
@@ -187,6 +195,8 @@ class CardCapture(Module):
             self.save(app)
         elif ch == "d":
             self.show_mask = not self.show_mask
+        elif ch == "g":
+            self._dump_detection()
         elif ch == "l" and self.phase == "learn":
             self.start_learning(app)
         elif ch == "a" and self.phase == "test":
@@ -231,6 +241,8 @@ class CardCapture(Module):
     # --- per frame -----------------------------------------------------------
     def update(self, dt, app):
         self._phase_t += dt
+        self._exp_unstable = bool(getattr(app.panel, "exposure_unstable", lambda: False)()
+                                  or getattr(app.camera, "dipping", lambda seconds=3.0: False)(2.5))     # the camera picture got much darker / brighter a moment ago
         if self.phase in ("clear", "learning"):
             self._poll_learning(app)
         if cv2 is None or not app.calib.ok:
@@ -405,7 +417,8 @@ class CardCapture(Module):
                     ctr = (ctr[0] + 0.5 * (c.center[0] - ctr[0]), ctr[1] + 0.5 * (c.center[1] - ctr[1]))
                     box = self._follow_box(box, ctr, c.box)
                 results.append((box, ctr, side, conf))
-            elif self.tracker.stable and self.learner.state == "ready" and self._size_ok(c.size) and self._lit(c):
+            elif self.tracker.stable and self.learner.state == "ready" and self._size_ok(c.size) and self._lit(c) \
+                    and not getattr(self, "_exp_unstable", False):       # (not in the dark moment after an exposure jump: the colours would be wrong)
                 # (only a card that has the size of the teaching cards: a card that is still being moved or only half
                 # seen would get a wrong, tiny ring - and our own ring would then hide the rest of the card)
                 crop = letterbox(crop_inner(crop_raw(self.board, c)))
@@ -479,8 +492,8 @@ class CardCapture(Module):
 
     def screen_title(self, app):
         """Top right of the header: the step we are in."""
-        return {"learn": "Step 1 · Teach", "clear": "Step 1 · Done", "learning": "Learning ...",
-                "test": "Step 2 · Test"}.get(self.phase, self.title)
+        return {"learn": "Step 1 · Teach", "clear": "Step 2 · Learn", "learning": "Step 2 · Learn",
+                "test": "Step 3 · Test"}.get(self.phase, self.title)
 
     def can_save(self):
         if self.reference is None or self._hand or not self.tracker.stable or not self.cards or self.problems():
@@ -547,18 +560,17 @@ class CardCapture(Module):
             return "Unclear shape: move cards apart", False
         if self.phase == "test":
             if not self.cards:
-                return "Step 2 of 2: put a card to test - positive or negative?", True
+                return "Step 3 of 3: put a card to test - positive or negative?", True
             if not self.tracker.stable:
                 return "Hold still ...", True
             if not all(self._lit(c) for c in self.cards if not self._flags_of(c)):
                 return "Lighting the card ...", True
             return "Put another card to test, or hold a hand on AGAIN", True
         if not self.cards:
-            return "Step 1 of 2: teach me - negative cards left, positive cards right", True
+            return "Step 1 of 3: teach me - negative cards left, positive cards right", True
         if not self.enough():
             n = self.counts()
-            return (f"Step 1 of 2: add cards - at least {cfg.MIN_TEACH_CARDS} negative (left) and "
-                    f"{cfg.MIN_TEACH_CARDS} positive (right), now {n['-']} and {n['+']}"), True
+            return f"Step 1 of 3: add cards - {cfg.MIN_TEACH_CARDS} per side needed (now {n['-']} / {n['+']})", True
         if not self.tracker.stable:
             return "Hold still ...", True
         if not all(self._lit(c) for c in self.cards):
@@ -829,6 +841,54 @@ class CardCapture(Module):
         self.reference[un] = self.board[un]
         print(f"[reference] {n} px of the table differed for {UNEXPLAINED_SECONDS:.0f} s and no card explains it: taken as empty table")
 
+    def _dump_detection(self):
+        """Key G: what does the detector see right now? Prints the regions that differ from the empty table (how strongly, and whether that is above
+        the threshold) and saves one picture: now | empty table | difference x4 | detector mask. For a card that is not recognized."""
+        if self.board is None or self.reference is None or cv2 is None:
+            print("[detect] no table picture yet")
+            return
+        from pathlib import Path
+        from projects.mushroom.cards import _match_exposure
+        board, ref = self.board, self.reference
+        hud = int(opt("HUD_FRAC") * board.shape[0])
+        board = _match_exposure(board, ref, hud)
+        diff = cv2.GaussianBlur(cv2.absdiff(board, ref).max(axis=2), (5, 5), 0)
+        otsu, _ = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thr = max(cfg.MIN_DIFF, int(otsu * cfg.OTSU_SCALE))
+        print(f"[detect] threshold {thr} (MIN_DIFF {cfg.MIN_DIFF}, Otsu {otsu:.0f} x {cfg.OTSU_SCALE}); cards known: {len(self.cards)}")
+        weak = (diff > 12).astype(np.uint8) * 255
+        weak[:hud] = 0
+        weak = cv2.morphologyEx(weak, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        cnts, _ = cv2.findContours(weak, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        rows = []
+        for c in cnts:
+            x, y, w, h = cv2.boundingRect(c)
+            if w * h < 1500:
+                continue
+            m = np.zeros(diff.shape, np.uint8)
+            cv2.drawContours(m, [c], -1, 255, -1)
+            v = diff[m > 0]
+            rows.append((x + w // 2, y + h // 2, w, h, float(v.mean()), float(np.percentile(v, 90)), float((v > thr).mean())))
+        rows.sort(key=lambda r: -r[2] * r[3])
+        for r in rows[:10]:
+            print(f"[detect] region at ({r[0]}, {r[1]}) {r[2]}x{r[3]} px: difference to the empty table: mean {r[4]:.0f}, 90% {r[5]:.0f}; "
+                  f"share of it above the threshold {r[6] * 100:.0f} %")
+        if not rows:
+            print("[detect] nothing differs from the empty table by more than 12")
+        for sp in self._spots:                                  # how strong is each card's light, and what does the camera make of the face?
+            m_g, clip = self._face_stats(sp)
+            std = art_std(self.board, sp.get("face") if sp.get("face") is not None else sp["box"], shrink=0.55)
+            if m_g is not None:
+                print(f"[detect] light at ({sp['center'][0]:.0f}, {sp['center'][1]:.0f}): level {sp.get('level') or screens.SPOT_COLOR[0]}, "
+                      f"face gray {m_g:.0f}, {clip * 100:.0f} % of the face pure white, picture variation {std if std is not None else 0:.1f}")
+        d = Path("data") / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        gray3 = lambda a: cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+        mask = self.mask if self.mask is not None else np.zeros(diff.shape, np.uint8)
+        vis = np.hstack([board, ref, gray3(np.clip(diff.astype(np.int32) * 4, 0, 255).astype(np.uint8)), gray3(mask)])
+        cv2.imwrite(str(d / "detect_dump.png"), cv2.resize(vis, None, fx=0.5, fy=0.5))
+        print("[detect] saved data/debug/detect_dump.png (picture now | empty table | difference x4 | what the detector sees)")
+
     def _heal_reference(self):
         """A big odd blob that stays: part of the table no longer looks like the empty-table picture (the projector or camera changed
         its brightness there, a light left a glow ...). Cards are bright, the table is not: in the blob, everything that is NOT card-bright
@@ -931,14 +991,35 @@ class CardCapture(Module):
                     kill.add(id(weak))
         return kill
 
+    def _face_stats(self, sp):
+        """(mean gray, share of clipped pixels) of the middle of the card's lit face; (None, None) if it cannot be measured.
+        Clipped = the camera shows it (almost) pure white: there the picture is gone (a pale picture in strong light)."""
+        quad = np.asarray(sp.get("face") if sp.get("face") is not None else sp["box"], np.float32)
+        ctr = quad.mean(axis=0)
+        q = (ctr + (quad - ctr) * 0.55).astype(np.int32)
+        x0, y0 = np.maximum(q.min(axis=0), 0)
+        x1, y1 = q.max(axis=0)
+        g = cv2.cvtColor(self.board, cv2.COLOR_BGR2GRAY)[y0:y1 + 1, x0:x1 + 1]
+        if g.size < 16:
+            return None, None
+        return float(g.mean()), float((g >= SPOT_CLIP).mean())
+
+    def _face_mean(self, sp):
+        """Mean gray of the middle of the card's lit face (None if it cannot be measured)."""
+        return self._face_stats(sp)[0]
+
     def _spot_has_art(self, sp):
         """Is there still a PICTURE in the middle of the light's patch? The light lies on the card's top face (measured), so the middle of
         THAT is looked at - not of the detected box, which is bigger and also holds the edge of the patch and the dark table: that edge
-        alone has so much contrast that an empty patch of light looked like a card with a picture (and its light never went out)."""
+        alone has so much contrast that an empty patch of light looked like a card with a picture (and its light never went out).
+        A pale picture (white mushroom on a white card) has little contrast in white light, so the limit is low (SPOT_ART_STD);
+        an empty patch of light is flat (std about 1-3). The measured value is kept for the log."""
         quad = sp.get("face")
         if quad is None:
             quad = sp["box"]
-        return has_art(self.board, quad, shrink=0.55)
+        std = art_std(self.board, quad, shrink=0.55)
+        sp["art_std"] = std
+        return std is None or std >= SPOT_ART_STD
 
     def _spot_cards(self):
         """Check every light (is the card still there, unchanged?) and give back the lit cards as Card objects."""
@@ -950,9 +1031,18 @@ class CardCapture(Module):
         kill = self._overlapping_lights()
         for sp in self._spots:
             ok, why = True, ""
-            if now - sp["t_on"] > SPOT_GRACE:
+            if not getattr(self, "_exp_unstable", False) and now - sp["t_on"] > SPOT_GRACE:
+                lvl = sp.get("level") or screens.SPOT_COLOR[0]
+                mean_g, clip = self._face_stats(sp)
+                if mean_g is not None and (mean_g > SPOT_WASHED or clip > SPOT_CLIP_FRAC) and lvl > SPOT_LEVEL_MIN:   # glare: the picture of the card is washed out by our own light
+                    sp["level"] = max(SPOT_LEVEL_MIN, lvl - SPOT_LEVEL_STEP)
+                    sp["t_on"], sp["snap"], sp["snap_after"] = now, None, now + 1.0              # (look again after the change)
+                    print(f"[light] the card at ({sp['center'][0]:.0f}, {sp['center'][1]:.0f}) is washed out (gray {mean_g:.0f}, {clip * 100:.0f} % of the face pure white): light {lvl} -> {sp['level']}")
+            if getattr(self, "_exp_unstable", False):
+                sp["snap"], sp["snap_after"] = None, now + 1.0           # the exposure jumped: no judging now, the card is looked at again once it is steady
+            elif now - sp["t_on"] > SPOT_GRACE:
                 if not self._spot_has_art(sp):                    # only a bright patch without a picture: the card was taken away
-                    ok, why = False, "no picture under the light"
+                    ok, why = False, "no picture under the light" + (f" (variation {sp['art_std']:.1f}, needs {SPOT_ART_STD:.0f})" if sp.get("art_std") is not None else "")
                 elif sp["snap"] is None:
                     if now >= sp.get("snap_after", 0.0):
                         sp["snap"] = self._snap(sp["box"])        # the card as it looks in its light
@@ -1169,6 +1259,7 @@ class CardCapture(Module):
 
     def draw(self, surf, app):
         spots = [self._light_pos(sp["box"], sp["center"]) for sp in self._spots] if self.spots_on else []     # (each light: its card's top face)
+        levels = [sp.get("level") for sp in self._spots] if self.spots_on else []
         if self._align is not None:
             screens.draw_align(surf, self._align["dots"], self._board_wh(), ALIGN_DOT)
         elif self.phase == "learning":
@@ -1178,11 +1269,11 @@ class CardCapture(Module):
             lit = [self._light_pos(box, center) for box, center, _s, _p in items]
             drawn = [(q, tuple(q.mean(axis=0)), side, conf) for q, (_b, _c, side, conf) in zip(lit, items)]         # (the ring lies around the WHITE light, not around the card box)
             pills, rings, ring_w = screens.draw_result(surf, app, drawn, self._board_wh())
-            screens.draw_spots(surf, spots, self._board_wh())
+            screens.draw_spots(surf, spots, self._board_wh(), levels)
             self._ignore = self._projection_mask(surf.get_size(), items, pills, rings, ring_w, self._affine())
         else:                                              # step 1 - and also while the teaching cards are taken away
             screens.draw_teach(surf, app, self.counts())
-            screens.draw_spots(surf, spots, self._board_wh())
+            screens.draw_spots(surf, spots, self._board_wh(), levels)
 
     # --- preview on the laptop screen -------------------------------------------------
     def overlay_image(self):
@@ -1230,6 +1321,8 @@ class CardCapture(Module):
                 self.key("w", app)
             elif k in (ord("m"), ord("M")):
                 self.key("m", app)
+            elif k in (ord("g"), ord("G")):
+                self.key("g", app)
             elif k in (ord("4"), ord("6"), ord("8"), ord("2"), ord("5")):
                 self.key(chr(k), app)
         except cv2.error:

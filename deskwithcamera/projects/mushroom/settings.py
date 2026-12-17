@@ -1,4 +1,4 @@
-"""Settings of the mushroom project (project-local; the shared settings are in the root config.py)."""
+"""Settings of the mushroom project (project-local; the shared settings are in core/config.py)."""
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -15,7 +15,7 @@ MIN_FILL = 0.75                      # blob area / bounding-rectangle area (low 
 OPEN_FRAC = 0.015                    # thin structures narrower than 1.5% of the board width are erased (frame / center line)
 EDGE_MARGIN_FRAC = 0.012             # ignore a strip along the board edge (where the projected frame line is)
 OTSU_SCALE = 0.4                     # threshold = this fraction of Otsu (lower = dark artwork is kept, more noise)
-MIN_DIFF = 35                        # smallest brightness difference to the empty table that counts
+MIN_DIFF = 24                        # smallest brightness difference to the empty table that counts (was 35: dark navy cards were missed; tested 24 ok, 28 misses them, 20 starts to find the frame lines)
 REF_CLEAN_KERNEL_FRAC = 0.25         # cards already on the table when the reference is taken: median window = this fraction of the width
 REFERENCE_FRAMES = 10                # frames averaged for the empty-table picture
 MIN_TEACH_CARDS = 3                  # LEARN is possible when at least this many cards lie on EACH side (negative and positive)
@@ -28,8 +28,8 @@ LONG_SIDE_HORIZONTAL = False         # False = saved card keeps the orientation 
 CARD_SIZE = 256                      # saved card images are CARD_SIZE x CARD_SIZE (aspect ratio kept, white padding)
 
 # --- Classification model -------------------------------------------------------
-MODEL_ID = 4                         # 1 = HSV + Linear SVM, 2 = MobileNetV2 + LogReg, 3 = HOG + Linear SVM, 4 = MobileNetV2 + Linear SVM
-AUGMENT_COPIES = 8                   # extra changed copies per teaching card (turned, brighter, shifted ...): 0 = none, 8 = steadier with few cards
+MODEL_ID = 1                         # 1 = HSV + Linear SVM, 2 = MobileNetV2 + LogReg, 3 = HOG + Linear SVM, 4 = MobileNetV2 + Linear SVM
+AUGMENT_COPIES = 0                   # extra changed copies per teaching card (turned, brighter, shifted ...): 0 = none, 8 = steadier with few cards
 
 # --- Learn & test flow ----------------------------------------------------------
 LEARN_USE_SAVED = False              # True = learn from the cards on the table AND all saved sessions; False = only the cards on the table

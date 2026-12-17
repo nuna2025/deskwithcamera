@@ -5,7 +5,7 @@
 
 This is the base screen of the mushroom sorting game.
 """
-import config
+from core import config
 from core.module import Module
 from core.shapes import draw_lower_bg, draw_minus, draw_plus, draw_split_line
 

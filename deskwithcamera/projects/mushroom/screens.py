@@ -9,7 +9,7 @@ import math
 
 import pygame
 
-import config
+from core import config
 from projects.mushroom import settings as cfg
 from core.buttons import row_center
 from core.shapes import draw_lower_bg, draw_minus, draw_plus, draw_split_line
@@ -140,17 +140,18 @@ def draw_result(surf, app, items, board_size):
     return pills, rings, ring_w
 
 
-def draw_spots(surf, boxes, board_size):
+def draw_spots(surf, boxes, board_size, levels=None):
     """White light on the recognized cards. boxes = card corners in board pixels (already shifted like the rings).
     Slightly smaller than the card: light that falls next to the card would be seen as part of it."""
     w, h = surf.get_size()
     bw, bh = board_size
     sx, sy = w / bw, h / bh
-    for box in boxes:
+    for i, box in enumerate(boxes):
         quad = [(float(x) * sx, float(y) * sy) for x, y in box]
         short = min(math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]),
                     math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1]))
-        pygame.draw.polygon(surf, SPOT_COLOR, _expanded_quad(quad, -max(3.0, SPOT_INSET * short)))
+        col = SPOT_COLOR if not levels or i >= len(levels) or levels[i] is None else (int(levels[i]),) * 3
+        pygame.draw.polygon(surf, col, _expanded_quad(quad, -max(3.0, SPOT_INSET * short)))
 
 
 def draw_align(surf, dots, board_size, side_frac):

@@ -190,6 +190,17 @@ def detect_cards(board, reference, board_size=None, return_mask=False, ignore_ma
     return (cards, kept) if return_mask else cards
 
 
+def art_std(board, box, shrink=0.6):
+    """How much the brightness varies in the middle of a card (None: too few pixels to say)."""
+    box = np.asarray(box, np.float32)
+    ctr = box.mean(axis=0)
+    q = (ctr + (box - ctr) * shrink).astype(np.int32)
+    m = np.zeros(board.shape[:2], np.uint8)
+    cv2.fillPoly(m, [q], 255)
+    vals = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)[m > 0]
+    return None if vals.size < 50 else float(vals.std())
+
+
 def has_art(board, box, min_std=10.0, shrink=0.6):
     """A real card shows a mushroom picture in its middle (dark cap, outlines): the brightness varies a lot there. An empty
     spot that only LOOKS changed (the light of our own projected ring / label, which stays on after the card was taken away)
